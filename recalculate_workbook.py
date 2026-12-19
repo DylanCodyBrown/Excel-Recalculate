@@ -48,18 +48,22 @@ import sys
 import tempfile
 import zipfile
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from io import BytesIO
 from pathlib import Path, PureWindowsPath
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 from urllib.parse import unquote
 from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 
 from openpyxl import load_workbook
+
+if TYPE_CHECKING:
+    import numpy
+    import numpy.typing
 from openpyxl.utils.cell import get_column_letter, range_boundaries
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 
@@ -143,6 +147,7 @@ class WorkbookContents:
     formula_cells: tuple[FormulaCell, ...]
     defined_names: tuple[DefinedName, ...]
     uses_1904_date_system: bool
+    contains_supplementary_characters: bool = False
 
 
 class UnsupportedReason(Enum):
@@ -157,6 +162,13 @@ class UnsupportedReason(Enum):
     DATE_SYSTEM_1904 = "workbook uses the 1904 date system"
     ENGINE_COULD_NOT_LOAD_WORKBOOK = "the calculation engine could not load the workbook"
     CALCULATION_FAILED = "the calculation engine produced no usable result"
+    ENGINE_CANNOT_PARSE_FORMULA = "the calculation engine cannot parse this formula"
+    SHEET_NAME_WITH_APOSTROPHE = "is on, or refers to, a sheet whose name contains an apostrophe (the engine cannot read such sheets)"
+    TEXT_POSITION_WITH_SUPPLEMENTARY_CHARACTERS = (
+        "counts text positions in a workbook holding characters outside the Basic Multilingual Plane"
+        " (Excel counts each as two, the engine as one)"
+    )
+    RESULT_TOO_LONG_FOR_A_CELL = "the result is longer than Excel's limit of 32,767 characters in a cell"
     DEPENDS_ON_UNSUPPORTED_CELL = "depends on a cell that could not be calculated reliably"
     DEPENDS_ON_UNSUPPORTED_LINKED_CELL = "depends on a cell in a linked workbook that could not be calculated reliably"
     CELL_NOT_FOUND_IN_SHEET = "cell element not found in the sheet part"
@@ -234,6 +246,10 @@ class WorkbookNotCalculable(Exception):
     """The calculation engine could not load the workbook at all."""
 
 
+class FormulaNotParsable(WorkbookNotCalculable):
+    """The engine stopped loading because it could not parse a formula."""
+
+
 def coordinates_in_range(cell_range: str) -> tuple[str, ...]:
     first_column, first_row, last_column, last_row = range_boundaries(cell_range.replace("$", ""))
     if first_column is None or first_row is None or last_column is None or last_row is None:
@@ -306,6 +322,20 @@ VERIFIED_FUNCTIONS: frozenset[str] = frozenset({
     "VALUETOTEXT", "VAR", "VAR.P", "VAR.S", "VARA", "VARP", "VARPA", "VLOOKUP", "WEEKDAY",
     "WEEKNUM", "WEIBULL", "WEIBULL.DIST", "WORKDAY", "WORKDAY.INTL", "XLOOKUP", "XMATCH",
     "XNPV", "XOR", "YIELD", "YIELDDISC", "YIELDMAT", "Z.TEST", "ZTEST",
+})
+
+
+# Verified on the samples, then found wrong by tools/stress/stress_test.py on large integers:
+# the engine computes them in 64-bit integers, which wrap around silently
+# (FACTDOUBLE(40) gives 8.6E+18 instead of 2.6E+24).
+FUNCTIONS_FAILING_STRESS_TESTS = frozenset({"FACTDOUBLE", "LCM"})
+TRUSTED_FUNCTIONS = VERIFIED_FUNCTIONS - FUNCTIONS_FAILING_STRESS_TESTS
+
+# Functions that count characters: Excel counts a character outside the Basic Multilingual
+# Plane (most emoji) as two, the engine counts it as one.
+TEXT_POSITION_FUNCTIONS = frozenset({
+    "LEN", "LENB", "LEFT", "LEFTB", "RIGHT", "RIGHTB", "MID", "MIDB", "FIND", "FINDB",
+    "SEARCH", "SEARCHB", "REPLACE", "REPLACEB", "CODE", "UNICODE", "TEXTBEFORE", "TEXTAFTER",
 })
 
 
@@ -396,6 +426,19 @@ def normalize_function_name(raw_name: str) -> str:
         if name.startswith(prefix):
             return name[len(prefix):]
     return name
+
+
+UNSIGNED_EXPONENT = re.compile(r"(?<![\w.$])((?:\d+\.?\d*|\.\d+)[eE])(\d)")
+
+
+def with_signed_exponents(formula_text: str) -> str:
+    """Write 1E5 as 1E+5 outside text literals: the same number, in the form Excel saves and the engine parses."""
+    pieces = re.split(r'("(?:[^"]|"")*")', formula_text)
+    return "".join(piece if piece.startswith('"') else UNSIGNED_EXPONENT.sub(r"\1+\2", piece) for piece in pieces)
+
+
+def has_unsigned_exponent(formula_text: str) -> bool:
+    return with_signed_exponents(formula_text) != formula_text
 
 
 # ---------------------------------------------------------------------------
@@ -551,6 +594,7 @@ class OpenpyxlWorkbookReader:
             formula_cells=without_array_members(formula_cells),
             defined_names=package.defined_names,
             uses_1904_date_system=package.uses_1904_date_system,
+            contains_supplementary_characters=contains_supplementary_characters(workbook),
         )
 
     def _formula_cells_of(self, sheet_name: str, rows: Iterable[tuple[object, ...]]) -> Iterable[FormulaCell]:
@@ -573,6 +617,19 @@ class OpenpyxlWorkbookReader:
         if isinstance(value, str) and value.startswith("="):
             return FormulaCell(address, value, FormulaKind.ORDINARY)
         return None
+
+
+FOUR_BYTE_UTF8_LEAD = re.compile(rb"[\xf0-\xf4]")
+
+
+def contains_supplementary_characters(workbook: bytes) -> bool:
+    """True when any text part holds a character outside the Basic Multilingual Plane (four bytes in UTF-8)."""
+    with zipfile.ZipFile(BytesIO(workbook)) as archive:
+        return any(
+            FOUR_BYTE_UTF8_LEAD.search(archive.read(name))
+            for name in archive.namelist()
+            if name.startswith("xl/") and name.endswith(".xml")
+        )
 
 
 def without_array_members(formula_cells: tuple[FormulaCell, ...]) -> tuple[FormulaCell, ...]:
@@ -733,7 +790,18 @@ def _with_external_target(relationships_text: str, new_target: str) -> str:
     return EXTERNAL_RELATIONSHIP_ELEMENT.sub(retarget, relationships_text)
 
 
-def stage_chain(chain: WorkbookChain, folder: Path) -> Path:
+@dataclass(frozen=True)
+class EnginePreparation:
+    """Changes made only to the engine's copy of a workbook; the output never sees them."""
+
+    set_aside: frozenset[CellAddress] = frozenset()  # formulas the engine cannot parse
+    repair_exponents: bool = False
+
+    def changes_anything(self) -> bool:
+        return bool(self.set_aside) or self.repair_exponents
+
+
+def stage_chain(chain: WorkbookChain, folder: Path, preparations: Mapping[str, EnginePreparation]) -> Path:
     """Copy every workbook of the chain into one folder with links pointing at the copies."""
     staged_by_path = {member.path: member.staged_name for member in chain.members}
     for member in chain.members:
@@ -742,8 +810,67 @@ def stage_chain(chain: WorkbookChain, folder: Path) -> Path:
             for link in member.links
             if link.resolved_path is not None and link.resolved_path in staged_by_path
         }
-        (folder / member.staged_name).write_bytes(retarget_links(member.path.read_bytes(), targets))
+        staged = retarget_links(member.path.read_bytes(), targets)
+        preparation = preparations.get(member.staged_name, EnginePreparation())
+        if preparation.changes_anything():
+            staged = prepare_for_engine(staged, preparation)
+        (folder / member.staged_name).write_bytes(staged)
     return folder / chain.root.staged_name
+
+
+FORMULA_ELEMENT = re.compile(r"<(?P<prefix>(?:[\w.-]+:)?)f(?P<attributes>(?:\s[^>]*?)?)(?:/>|(?<!/)>(?P<text>.*?)</(?P=prefix)f>)", re.DOTALL)
+SHARED_INDEX_ATTRIBUTE = re.compile(r"""\ssi\s*=\s*["'](\d+)["']""")
+SET_ASIDE_ERROR = ErrorValue.NOT_AVAILABLE
+
+
+def prepare_for_engine(workbook: bytes, preparation: EnginePreparation) -> bytes:
+    package = WorkbookPackage.from_bytes(workbook)
+    replacements: dict[str, bytes] = {}
+    with zipfile.ZipFile(BytesIO(workbook)) as archive:
+        for sheet_name, part_path in package.sheet_part_paths.items():
+            set_aside = frozenset(address.coordinate for address in preparation.set_aside if address.sheet_name == sheet_name)
+            if set_aside or preparation.repair_exponents:
+                text = archive.read(part_path).decode("utf-8")
+                replacements[part_path] = _prepared_sheet(text, set_aside, preparation.repair_exponents).encode("utf-8")
+        return copy_archive(archive, replacements)
+
+
+def _prepared_sheet(sheet_text: str, set_aside: frozenset[str], repair_exponents: bool) -> str:
+    """Replace set-aside formulas (and shared formulas that copy them) with #N/A; sign bare exponents."""
+    set_aside_shared_indexes = _shared_indexes_of(sheet_text, set_aside)
+
+    def prepare_cell(cell: re.Match[str]) -> str:
+        body = cell["body"] or ""
+        formula = FORMULA_ELEMENT.search(body)
+        if formula is None:
+            return cell.group(0)
+        reference = REFERENCE_ATTRIBUTE.search(cell["attributes"])
+        coordinate = reference.group(1).replace("$", "").upper() if reference else ""
+        shared = SHARED_INDEX_ATTRIBUTE.search(formula["attributes"])
+        if coordinate in set_aside or (shared is not None and shared.group(1) in set_aside_shared_indexes):
+            return rewrite_cell_element("c", cell["prefix"], cell["attributes"], "", StoredValue.of(SET_ASIDE_ERROR))
+        if repair_exponents and formula["text"]:
+            repaired = escape(with_signed_exponents(unescape_xml_text(formula["text"])))
+            new_formula = f'<{formula["prefix"]}f{formula["attributes"]}>{repaired}</{formula["prefix"]}f>'
+            return cell.group(0).replace(formula.group(0), new_formula, 1)
+        return cell.group(0)
+
+    return SHEET_CELL_ELEMENT.sub(prepare_cell, sheet_text)
+
+
+def _shared_indexes_of(sheet_text: str, coordinates: frozenset[str]) -> frozenset[str]:
+    """Shared formula groups whose anchor cell is among the coordinates."""
+    if not coordinates:
+        return frozenset()
+    indexes: set[str] = set()
+    for cell in SHEET_CELL_ELEMENT.finditer(sheet_text):
+        reference = REFERENCE_ATTRIBUTE.search(cell["attributes"])
+        formula = FORMULA_ELEMENT.search(cell["body"] or "")
+        if reference and formula and formula["text"] and reference.group(1).replace("$", "").upper() in coordinates:
+            shared = SHARED_INDEX_ATTRIBUTE.search(formula["attributes"])
+            if shared is not None:
+                indexes.add(shared.group(1))
+    return frozenset(indexes)
 
 
 # ---------------------------------------------------------------------------
@@ -767,6 +894,8 @@ class CalculationOutcome:
 
 class Calculator(Protocol):
     def calculate(self, root_path: Path, sheet_names_by_workbook: Mapping[str, tuple[str, ...]]) -> CalculationOutcome: ...
+
+    def find_unparsable(self, formula_texts: Iterable[str]) -> frozenset[str]: ...
 
 
 @dataclass(frozen=True)
@@ -823,9 +952,11 @@ class FormulasEngineCalculator:
 
         _silence_engine_logging()
         try:
-            with _engine_progress_bars_disabled():
+            with _engine_progress_bars_disabled(), _engine_corrections():
                 model = formulas.ExcelModel().loads(str(root_path)).finish()
                 solution = model.calculate()
+        except formulas.errors.FormulaError as error:
+            raise FormulaNotParsable(f"{type(error).__name__}: {error}") from error
         except Exception as error:  # the engine raises many unrelated types
             raise WorkbookNotCalculable(f"{type(error).__name__}: {error}") from error
         translator = EngineKeyTranslator.for_workbooks(sheet_names_by_workbook)
@@ -833,6 +964,17 @@ class FormulasEngineCalculator:
             values=self._values_from(solution, translator),
             dependency_graph=self._dependency_graph_from(model.dsp.dmap.succ, translator),
         )
+
+    def find_unparsable(self, formula_texts: Iterable[str]) -> frozenset[str]:
+        import formulas
+
+        unparsable: set[str] = set()
+        for text in set(formula_texts):
+            try:
+                formulas.Parser().ast(text)
+            except Exception:  # the parser raises several types for one meaning
+                unparsable.add(text)
+        return frozenset(unparsable)
 
     def _values_from(self, solution: Mapping[object, object], translator: EngineKeyTranslator) -> dict[WorkbookCell, EngineValue]:
         values: dict[WorkbookCell, EngineValue] = {}
@@ -871,6 +1013,264 @@ def _engine_progress_bars_disabled() -> Iterator[None]:
         progress_module.tqdm = original
 
 
+LARGEST_FACTORIAL_BELOW_OVERFLOW = 170  # 171! exceeds the largest double, 1.7976931348623157E+308
+
+
+@contextmanager
+def _engine_corrections() -> Iterator[None]:
+    """Correct engine results that tools/stress/stress_test.py found wrong.
+
+    Microsoft documents that Excel shows #NUM! when a result overflows
+    ("Floating-point arithmetic may give inaccurate results in Excel").
+    - The ^ operator raised an uncaught overflow and gave #VALUE!; it now uses the
+      engine's own POWER function, which returns #NUM! on overflow.
+    - FACT gave #VALUE! from FACT(21) upward because it handed numpy an integer wider
+      than 64 bits; it now returns the factorial as a double, and #NUM! past 170.
+    - INDEX on a reference built a reference object for every cell of the range to
+      return one (640 milliseconds a call on 20,000 rows). It now builds only the
+      selected cell when the position is plain; anything else uses the engine's code.
+    - MATCH, XMATCH, LOOKUP, XLOOKUP, VLOOKUP and HLOOKUP classified, copied and
+      lower-cased the whole lookup range on every call. That preparation depends only
+      on the range, so it is now done once per range and calculation, then reused.
+    """
+    import formulas.functions.math as engine_math  # type: ignore[import-untyped]
+    import numpy
+    import formulas.functions.operators as engine_operators  # type: ignore[import-untyped]
+    from formulas.functions import Error, wrap_ufunc
+
+    def factorial(number: float) -> object:
+        whole = int(number)
+        if whole < 0 or whole > LARGEST_FACTORIAL_BELOW_OVERFLOW:
+            return Error.errors["#NUM!"]
+        return float(math.factorial(whole))
+
+    import formulas.functions.look as engine_lookup  # type: ignore[import-untyped]
+
+    lookup_preparation = PreparedLookupRanges(engine_lookup)
+    replacements = (
+        (engine_operators.OPERATORS, "^", wrap_ufunc(engine_math.xpower)),
+        (engine_math.FUNCTIONS, "FACT", wrap_ufunc(factorial)),
+        (engine_lookup.FUNCTIONS, "INDEX", single_cell_index_registration(engine_lookup)),
+        *lookup_preparation.registrations(),
+        (vars(engine_lookup), "args_parser_match_array", lookup_preparation.match_arguments),
+    )
+    originals = [(table, key, table[key]) for table, key, _ in replacements]
+    for table, key, replacement in replacements:
+        table[key] = replacement
+    try:
+        with numpy.errstate(over="ignore"):  # overflow becomes #NUM! on purpose
+            yield
+    finally:
+        for table, key, original in originals:
+            table[key] = original
+
+
+class PreparedLookupRanges:
+    """Prepares each lookup range once per calculation instead of once per formula.
+
+    The engine prepares a lookup range (type of every element, lower-cased copy,
+    positions) inside each call. The preparation depends only on the range's
+    elements. Every formula that names the same range gets a view of the same
+    buffer, so a view is identified by its owning array, start, shape and strides:
+    equal identities show the same elements. The owning arrays are held, so no
+    identity is reused while the calculation runs.
+    """
+
+    def __init__(self, engine_lookup: object) -> None:
+        self._engine = engine_lookup
+        self._prepared: dict[tuple[object, ...], tuple[object, tuple[object, ...]]] = {}
+        self._original_match_arguments = getattr(engine_lookup, "args_parser_match_array")
+        self._original_hlookup_arguments = getattr(engine_lookup, "args_parser_hlookup")
+
+    def match_arguments(self, value: object, lookup_range: object, match_type: object = 1, lower: object = None) -> tuple[object, ...]:
+        lower = lower if lower is not None else getattr(self._engine, "_lower")
+        prepared = self._prepare(lookup_range, (id(lower),), lambda: self._prepare_range(lookup_range, lower))
+        return self._value_part(value, lower) + prepared + (_first_value(match_type),)
+
+    def hlookup_arguments(
+        self, value: object, table: object, row_number: object, match_type: object = 1, transpose: bool = False
+    ) -> tuple[object, ...]:
+        import numpy
+        from formulas.functions import Error, FoundError, _text2num
+
+        index = int(_text2num(numpy.ravel(as_array_like(row_number))[0]) - 1)
+        lower = getattr(self._engine, "_lower")
+
+        def prepare() -> tuple[object, ...]:
+            grid = numpy.atleast_2d(as_array_like(table))
+            grid = grid.T if transpose else grid
+            try:
+                result_line = grid[index].ravel()
+            except IndexError:
+                return ("#REF!",)
+            return self._prepare_range(grid[0].ravel(), lower) + (result_line,)
+
+        prepared = self._prepare(table, (int(transpose), index), prepare)
+        if len(prepared) == 1:  # the row or column number is outside the table
+            raise FoundError(err=Error.errors["#REF!"])
+        return self._value_part(value, lower) + prepared[:4] + (bool(match_type),) + prepared[4:]
+
+    def registrations(self) -> tuple[tuple[dict[str, object], str, object], ...]:
+        import functools
+
+        from formulas.functions import get_error, wrap_ufunc
+
+        functions: dict[str, object] = getattr(self._engine, "FUNCTIONS")
+        lookup = getattr(self._engine, "xlookup")
+
+        def lookup_registration(transpose: bool) -> object:
+            return wrap_ufunc(
+                lookup, input_parser=lambda *arguments: arguments,
+                args_parser=functools.partial(self.hlookup_arguments, transpose=transpose),
+                check_error=lambda *arguments: get_error(arguments[1]), excluded={3, 4, 5, 6, 7, 8},
+            )
+
+        match = wrap_ufunc(
+            getattr(self._engine, "xmatch"), check_error=lambda *arguments: get_error(arguments[1]), excluded={3, 4, 5, 6, 7},
+            args_parser=self.match_arguments, input_parser=lambda *arguments: arguments,
+        )
+        return ((functions, "MATCH", match), (functions, "HLOOKUP", lookup_registration(False)), (functions, "VLOOKUP", lookup_registration(True)))
+
+    def _prepare(self, array: object, purpose: tuple[int, ...], prepare: Callable[[], tuple[object, ...]]) -> tuple[object, ...]:
+        identity = array_view_identity(array)
+        if identity is None:
+            return prepare()
+        owner, key = identity
+        found = self._prepared.get(key + purpose)
+        if found is None or found[0] is not owner:
+            found = (owner, prepare())
+            self._prepared[key + purpose] = found
+        return found[1]
+
+    def _prepare_range(self, lookup_range: object, lower: object) -> tuple[object, ...]:
+        """The range half of the engine's args_parser_match_array, unchanged."""
+        import numpy
+
+        classify = getattr(self._engine, "_vect_get_type_id")
+        raw = numpy.ravel(as_array_like(lookup_range))
+        prepared = raw.copy()
+        types = classify(prepared)
+        text = types == 1
+        if text.any():
+            prepared[text] = lower(prepared[text].astype(str))  # type: ignore[operator]
+        return numpy.arange(1, prepared.size + 1), types, prepared, raw
+
+    def _value_part(self, value: object, lower: object) -> tuple[object, ...]:
+        """The value half of the engine's args_parser_match_array, unchanged."""
+        import numpy
+        from formulas.functions import replace_empty
+
+        raw = numpy.asarray(replace_empty(value), dtype=object)
+        prepared = raw.copy()
+        types = getattr(self._engine, "_vect_get_type_id")(prepared)
+        text = types == 1
+        if text.any():
+            prepared[text] = lower(prepared[text].astype(str))  # type: ignore[operator]
+        return types, prepared, raw
+
+
+def array_view_identity(value: object) -> tuple[object, tuple[object, ...]] | None:
+    """(owning array, key) for a numpy array: same key means the same elements while the owner lives."""
+    import numpy
+
+    if not isinstance(value, numpy.ndarray):
+        return None
+    owner: numpy.typing.NDArray[numpy.generic] = value
+    while isinstance(owner.base, numpy.ndarray):
+        owner = owner.base
+    start = value.__array_interface__["data"][0]
+    return owner, (id(owner), start, value.shape, value.strides, value.dtype.str)
+
+
+def as_array_like(value: object) -> numpy.typing.ArrayLike:
+    """Engine values are numbers, text, errors or numpy arrays: all array-like to numpy."""
+    return cast("numpy.typing.ArrayLike", value)
+
+
+def _first_value(value: object) -> object:
+    from formulas.functions import flatten
+
+    return next(flatten([value], None))
+
+
+def single_cell_index_registration(engine_lookup: object) -> object:
+    """INDEX registered as the engine registers it, with a fast path for one plain position."""
+    import numpy
+    from formulas.functions import COMPILING, Array, get_error, parse_ranges, wrap_func, wrap_impure_func
+    from formulas.ranges import Ranges  # type: ignore[import-untyped]
+    from formulas.tokens.operand import _index2col  # type: ignore[import-untyped]
+
+    engine_index = getattr(engine_lookup, "xindex")
+
+    def index(array: object, row_number: object, column_number: object = None, area_number: object = 1) -> object:
+        if not isinstance(array, Ranges) or array.is_set or len(array.ranges) != 1:
+            return engine_index(array, row_number, column_number, area_number)
+        (row, column, area), _ = parse_ranges(row_number, column_number, area_number)
+        if all(_is_one_value(argument) for argument in (row, column, area)):
+            error = get_error(row, column, area)
+            if error:  # the engine returns the first error before it looks at the range
+                return numpy.asarray([[error]], object).view(Array)
+        position = _single_cell_position(array.ranges[0], row, column, area)
+        if position is None:
+            return engine_index(array, row_number, column_number, area_number)
+        return _reference_to_cell(Ranges, _index2col, array, *position)
+
+    return {"extra_inputs": {COMPILING: False}, "function": wrap_impure_func(wrap_func(index, ranges=True))}
+
+
+def _is_one_value(argument: object) -> bool:
+    import numpy
+
+    return not isinstance(argument, numpy.ndarray) or argument.size == 1
+
+
+def _single_cell_position(cell_range: Mapping[str, object], row: object, column: object, area: object) -> tuple[int, int] | None:
+    """The 1-based (row, column) INDEX selects, or None when the engine's own code must decide."""
+    rows = int(str(cell_range["r2"])) - int(str(cell_range["r1"])) + 1
+    columns = int(str(cell_range["n2"])) - int(str(cell_range["n1"])) + 1
+    row_position, column_position = _plain_position(row), _plain_position(column)
+    if column is None:
+        if rows != 1 and columns != 1:
+            return None
+        row_position, column_position = (1, row_position) if rows == 1 else (row_position, 1)
+    if row_position is None or column_position is None or _plain_position(area) != 1:
+        return None
+    if row_position > rows or column_position > columns:
+        return None
+    return row_position, column_position
+
+
+def _plain_position(value: object) -> int | None:
+    """A whole number of at least 1 given as one number; None for anything else."""
+    import numpy
+    from formulas.tokens.operand import XlError
+
+    if isinstance(value, numpy.ndarray):
+        if value.size != 1:
+            return None
+        value = value.ravel()[0]
+    if isinstance(value, (bool, XlError)) or not isinstance(value, (int, float, numpy.integer, numpy.floating)):
+        return None
+    return int(value) if value >= 1 else None
+
+
+def _reference_to_cell(ranges_type: type, column_name: object, array: object, row_position: int, column_position: int) -> object:
+    """The one-cell reference the engine's INDEX would have built for this position."""
+    cell_range = getattr(array, "ranges")[0]
+    values = getattr(array, "values")
+    row = int(cell_range["r1"]) + row_position - 1
+    column = int(cell_range["n1"]) + column_position - 1
+    letters = column_name(column)  # type: ignore[operator]
+    reference = f"{letters}{row}"
+    sheet_id = cell_range["sheet_id"]
+    cell = {
+        "r1": row, "r2": row, "c1": letters, "c2": letters, "n1": column, "n2": column,
+        "ref": reference, "name": f"{sheet_id}!{reference}" if sheet_id else reference, "sheet_id": sheet_id,
+    }
+    value = ranges_type((cell_range,), values).value[row_position - 1, column_position - 1]
+    return ranges_type(values=dict(values)).set_value(cell, value)
+
+
 def _flatten(engine_value: object) -> list[object]:
     import numpy
 
@@ -882,7 +1282,7 @@ def _flatten(engine_value: object) -> list[object]:
 def convert_engine_value(raw_value: object) -> EngineValue | None:
     """Translate one engine value; None means no usable result."""
     import numpy
-    from formulas.tokens.operand import XlError  # type: ignore[import-untyped]
+    from formulas.tokens.operand import XlError
     from schedula import EMPTY  # type: ignore[import-untyped]
 
     if isinstance(raw_value, XlError):
@@ -931,15 +1331,37 @@ def defined_name_keys(defined_names: Iterable[DefinedName]) -> frozenset[str]:
     return frozenset(name.name.upper() for name in defined_names)
 
 
+@dataclass(frozen=True)
+class CheckContext:
+    """What the checker needs to know about the workbook as a whole."""
+
+    available_link_numbers: frozenset[int]
+    apostrophe_sheet_markers: tuple[str, ...]  # upper-case sheet names as formulas write them ('' for ')
+    contains_supplementary_characters: bool
+
+    @classmethod
+    def of(cls, contents: WorkbookContents, available_link_numbers: frozenset[int]) -> CheckContext:
+        return cls(
+            available_link_numbers=available_link_numbers,
+            apostrophe_sheet_markers=tuple(name.replace("'", "''").upper() for name in contents.sheet_names if "'" in name),
+            contains_supplementary_characters=contents.contains_supplementary_characters,
+        )
+
+    def refers_to_apostrophe_sheet(self, formula_text: str) -> bool:
+        upper_text = formula_text.upper()
+        return any(marker in upper_text for marker in self.apostrophe_sheet_markers)
+
+
 class FormulaCoverageChecker:
     def __init__(self, catalog: FunctionCatalog) -> None:
         self._catalog = catalog
 
     def find_statically_unsupported(self, contents: WorkbookContents, available_link_numbers: frozenset[int]) -> CoverageAccumulator:
         accumulator = CoverageAccumulator()
-        name_problems = self._problems_of_defined_names(contents.defined_names, available_link_numbers)
+        context = CheckContext.of(contents, available_link_numbers)
+        name_problems = self._problems_of_defined_names(contents.defined_names, context)
         for cell in contents.formula_cells:
-            self._check_cell(cell, contents, name_problems, available_link_numbers, accumulator)
+            self._check_cell(cell, contents, name_problems, context, accumulator)
         return accumulator
 
     def _check_cell(
@@ -947,7 +1369,7 @@ class FormulaCoverageChecker:
         cell: FormulaCell,
         contents: WorkbookContents,
         name_problems: Mapping[str, NameProblems],
-        available_link_numbers: frozenset[int],
+        context: CheckContext,
         accumulator: CoverageAccumulator,
     ) -> None:
         if cell.kind is FormulaKind.WHAT_IF_DATA_TABLE:
@@ -958,43 +1380,45 @@ class FormulaCoverageChecker:
             return
         if contents.uses_1904_date_system:
             accumulator.add(cell.address, UnsupportedReason.DATE_SYSTEM_1904)
+        if "'" in cell.address.sheet_name:
+            accumulator.add(cell.address, UnsupportedReason.SHEET_NAME_WITH_APOSTROPHE)
         findings = analyze_formula_text(cell.formula_text)
-        for reason, names in self._problems_of_findings(findings, name_problems, available_link_numbers):
+        for reason, names in self._problems_of_formula(cell.formula_text, findings, name_problems, context):
             accumulator.add(cell.address, reason, names)
         undefined = findings.names_used - defined_name_keys(contents.defined_names)
         if undefined:
             accumulator.add(cell.address, UnsupportedReason.UNDEFINED_NAME, undefined)
 
-    def _problems_of_findings(
-        self, findings: FormulaFindings, name_problems: Mapping[str, NameProblems], available_link_numbers: frozenset[int]
+    def _problems_of_formula(
+        self, formula_text: str, findings: FormulaFindings, name_problems: Mapping[str, NameProblems], context: CheckContext
     ) -> Iterable[tuple[UnsupportedReason, frozenset[str]]]:
         unverified = frozenset(name for name in findings.function_names if not self._catalog.is_verified(name))
         if unverified:
             yield UnsupportedReason.UNVERIFIED_FUNCTION, unverified
-        missing_links = findings.linked_workbook_numbers - available_link_numbers
+        missing_links = findings.linked_workbook_numbers - context.available_link_numbers
         if missing_links or findings.refers_to_unnumbered_workbook:
             yield UnsupportedReason.EXTERNAL_WORKBOOK_REFERENCE, frozenset(f"[{number}]" for number in missing_links)
         if findings.uses_excel_table_reference:
             yield UnsupportedReason.EXCEL_TABLE_REFERENCE, frozenset()
         if findings.uses_double_negation:
             yield UnsupportedReason.DOUBLE_NEGATION, frozenset()
+        if context.refers_to_apostrophe_sheet(formula_text):
+            yield UnsupportedReason.SHEET_NAME_WITH_APOSTROPHE, frozenset()
+        position_functions = findings.function_names & TEXT_POSITION_FUNCTIONS
+        if context.contains_supplementary_characters and position_functions:
+            yield UnsupportedReason.TEXT_POSITION_WITH_SUPPLEMENTARY_CHARACTERS, position_functions
         for identifier in findings.names_used & name_problems.keys():
             for reason in name_problems[identifier].reasons:
                 yield reason, name_problems[identifier].offending_names | {identifier}
 
-    def _problems_of_defined_names(
-        self, defined_names: Iterable[DefinedName], available_link_numbers: frozenset[int]
-    ) -> dict[str, NameProblems]:
+    def _problems_of_defined_names(self, defined_names: Iterable[DefinedName], context: CheckContext) -> dict[str, NameProblems]:
         """Problems of each name, following names that refer to other names."""
         by_name = {name.name.upper(): name for name in defined_names if not name.name.startswith("_xlnm.")}
-        problems = {
-            upper_name: self._problems_of_name(upper_name, by_name, available_link_numbers, frozenset())
-            for upper_name in by_name
-        }
+        problems = {upper_name: self._problems_of_name(upper_name, by_name, context, frozenset()) for upper_name in by_name}
         return {name: found for name, found in problems.items() if found.reasons}
 
     def _problems_of_name(
-        self, upper_name: str, by_name: Mapping[str, DefinedName], available_link_numbers: frozenset[int], visiting: frozenset[str]
+        self, upper_name: str, by_name: Mapping[str, DefinedName], context: CheckContext, visiting: frozenset[str]
     ) -> NameProblems:
         defined = by_name[upper_name]
         if defined.scoped_to_one_sheet:
@@ -1002,11 +1426,11 @@ class FormulaCoverageChecker:
         findings = analyze_formula_text(defined.formula_text)
         reasons: set[UnsupportedReason] = set()
         names: set[str] = set()
-        for reason, offending in self._problems_of_findings(findings, {}, available_link_numbers):
+        for reason, offending in self._problems_of_formula(defined.formula_text, findings, {}, context):
             reasons.add(reason)
             names.update(offending)
         for referenced in (findings.names_used & by_name.keys()) - visiting - {upper_name}:
-            nested = self._problems_of_name(referenced, by_name, available_link_numbers, visiting | {upper_name})
+            nested = self._problems_of_name(referenced, by_name, context, visiting | {upper_name})
             reasons.update(nested.reasons)
             names.update(nested.offending_names)
         return NameProblems(frozenset(reasons), frozenset(names))
@@ -1361,6 +1785,9 @@ class CheckedMember:
     contents: WorkbookContents
     unsupported: CoverageAccumulator
 
+    def needs_exponent_repair(self) -> bool:
+        return any(has_unsigned_exponent(cell.formula_text) for cell in self.contents.formula_cells)
+
     def unsupported_cells(self) -> set[WorkbookCell]:
         return {
             WorkbookCell(self.member.staged_name, address)
@@ -1401,7 +1828,8 @@ class WorkbookRecalculator:
         checked = [self._check(member) for member in chain.members]
         root = checked[0]
         with tempfile.TemporaryDirectory(prefix="recalculate-") as folder:
-            results = self._calculate_reliable_results(stage_chain(chain, Path(folder)), checked)
+            calculation = self._calculate_chain(chain, checked, Path(folder))
+        results = self._reliable_results(checked, calculation) if calculation is not None else ReliableResults({}, {})
         outcome = self._writer.write(input_path.read_bytes(), WorkbookUpdate(results.formula_values, results.linked_values_by_link_part))
         self._mark_cells_not_written(root.contents, results.formula_values, outcome.written, root.unsupported)
         report = build_report(input_path, output_path, root.contents, outcome.written, results.formula_values, root.unsupported, chain.root.links)
@@ -1412,17 +1840,41 @@ class WorkbookRecalculator:
         contents = self._reader.read(member.path.read_bytes())
         return CheckedMember(member, contents, self._checker.find_statically_unsupported(contents, member.available_link_numbers()))
 
-    def _calculate_reliable_results(self, staged_root: Path, checked: list[CheckedMember]) -> ReliableResults:
-        root = checked[0]
+    def _calculate_chain(self, chain: WorkbookChain, checked: list[CheckedMember], folder: Path) -> CalculationOutcome | None:
+        """Calculate; if the engine cannot parse a formula, set those formulas aside and try once more."""
         sheet_names = {item.member.staged_name: item.contents.sheet_names for item in checked}
+        preparations = {item.member.staged_name: EnginePreparation(repair_exponents=item.needs_exponent_repair()) for item in checked}
         try:
-            calculation = self._calculator.calculate(staged_root, sheet_names)
+            return self._calculator.calculate(stage_chain(chain, folder, preparations), sheet_names)
+        except FormulaNotParsable:
+            preparations = {item.member.staged_name: self._set_aside_unparsable(item, preparations[item.member.staged_name]) for item in checked}
         except WorkbookNotCalculable as error:
-            for cell in root.contents.formula_cells:
-                root.unsupported.add(cell.address, UnsupportedReason.ENGINE_COULD_NOT_LOAD_WORKBOOK, {str(error)[:200]})
-            return ReliableResults({}, {})
+            self._give_up(checked[0], error)
+            return None
+        try:
+            return self._calculator.calculate(stage_chain(chain, folder, preparations), sheet_names)
+        except WorkbookNotCalculable as error:
+            self._give_up(checked[0], error)
+            return None
+
+    def _set_aside_unparsable(self, item: CheckedMember, preparation: EnginePreparation) -> EnginePreparation:
+        texts = {cell.address: with_signed_exponents(cell.formula_text) for cell in item.contents.formula_cells}
+        unparsable = self._calculator.find_unparsable(texts.values())
+        set_aside = frozenset(address for address, text in texts.items() if text in unparsable)
+        for address in set_aside:
+            item.unsupported.add(address, UnsupportedReason.ENGINE_CANNOT_PARSE_FORMULA)
+        return EnginePreparation(set_aside=set_aside, repair_exponents=preparation.repair_exponents)
+
+    def _give_up(self, root: CheckedMember, error: WorkbookNotCalculable) -> None:
+        for cell in root.contents.formula_cells:
+            root.unsupported.add(cell.address, UnsupportedReason.ENGINE_COULD_NOT_LOAD_WORKBOOK, {str(error)[:200]})
+
+    def _reliable_results(self, checked: list[CheckedMember], calculation: CalculationOutcome) -> ReliableResults:
+        root = checked[0]
         root_values = {cell.address: value for cell, value in calculation.values.items() if cell.workbook == root.member.staged_name}
         self._mark_cells_without_result(root.contents, root_values, root.unsupported)
+        for item in checked:
+            self._mark_results_too_long(item, calculation.values)
         self._mark_dependents(checked, calculation.dependency_graph)
         return ReliableResults(
             formula_values=self._reliable_formula_values(root, root_values),
@@ -1435,6 +1887,12 @@ class WorkbookRecalculator:
         for cell in contents.formula_cells:
             if cell.address not in values:
                 unsupported.add(cell.address, UnsupportedReason.CALCULATION_FAILED)
+
+    def _mark_results_too_long(self, item: CheckedMember, values: Mapping[WorkbookCell, EngineValue]) -> None:
+        for cell in item.contents.formula_cells:
+            value = values.get(WorkbookCell(item.member.staged_name, cell.address))
+            if isinstance(value, str) and len(value) > MAXIMUM_CELL_TEXT_LENGTH:
+                item.unsupported.add(cell.address, UnsupportedReason.RESULT_TOO_LONG_FOR_A_CELL)
 
     def _mark_dependents(self, checked: list[CheckedMember], graph: DependencyGraph) -> None:
         root = checked[0]
@@ -1556,7 +2014,7 @@ def build_default_recalculator(
 ) -> WorkbookRecalculator:
     return WorkbookRecalculator(
         reader=OpenpyxlWorkbookReader(),
-        checker=FormulaCoverageChecker(VerifiedFunctionCatalog(VERIFIED_FUNCTIONS)),
+        checker=FormulaCoverageChecker(VerifiedFunctionCatalog(TRUSTED_FUNCTIONS)),
         calculator=FormulasEngineCalculator(),
         discoverer=WorkbookChainDiscoverer(LinkedWorkbookLocator(search_folders), maximum_linked_workbooks),
         writer=CachedValueWriter(),
@@ -1597,8 +2055,20 @@ def print_summary(report: RecalculationReport) -> None:
         print(f"  ... and {len(report.unsupported_formulas) - 20} more (see the {CALCULATION_LOG_SHEET_NAME} sheet or the report file)")
 
 
+UNREADABLE_WORKBOOK_ERRORS = (zipfile.BadZipFile, WorkbookNotCalculable, KeyError, ElementTree.ParseError, UnicodeDecodeError, OSError)
+EXIT_CODE_UNREADABLE_WORKBOOK = 2
+
+
 def main(arguments: list[str]) -> int:
     options = parse_arguments(arguments)
+    try:
+        return recalculate_from_command_line(options)
+    except UNREADABLE_WORKBOOK_ERRORS as error:
+        print(f"cannot recalculate {options.input}: {type(error).__name__}: {error}", file=sys.stderr)
+        return EXIT_CODE_UNREADABLE_WORKBOOK
+
+
+def recalculate_from_command_line(options: argparse.Namespace) -> int:
     recalculator = build_default_recalculator(tuple(options.search_folder), options.maximum_linked_workbooks)
     if options.save_linked_workbooks:
         for linked_report in save_linked_workbooks(recalculator, options.input):

@@ -6,6 +6,7 @@ by asking the engine, so a wrong calculation order shows up as a wrong value.
 
 from __future__ import annotations
 
+import math
 import os
 import random
 import re
@@ -20,6 +21,7 @@ from openpyxl.workbook.defined_name import DefinedName as OpenpyxlDefinedName
 from openpyxl.worksheet.formula import ArrayFormula
 
 import recalculate_workbook as subject
+from tools.link_parts import add_external_link
 
 WorkbookBuilder = Callable[[Workbook], None]
 
@@ -420,55 +422,6 @@ def test_output_opens_with_openpyxl_and_keeps_formulas(tmp_path: Path) -> None:
 
 # ---------------------------------------------------------------- linked workbooks
 
-EXTERNAL_LINK_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml"
-RELATIONSHIP_TYPES = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-
-
-def external_link_part(sheet_names: list[str], cached_cells: dict[str, dict[str, str]]) -> str:
-    """An externalLink part as Excel writes it: sheet names plus the cached copy of linked cells."""
-    names = "".join(f'<sheetName val="{name}"/>' for name in sheet_names)
-    data = ""
-    for index, name in enumerate(sheet_names):
-        cells = "".join(f'<cell r="{coordinate}"><v>{value}</v></cell>' for coordinate, value in cached_cells.get(name, {}).items())
-        rows = f'<row r="1">{cells}</row>' if cells else ""
-        data += f'<sheetData sheetId="{index}">{rows}</sheetData>'
-    return (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
-        '<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
-        f'xmlns:r="{RELATIONSHIP_TYPES}"><externalBook r:id="rId1"><sheetNames>{names}</sheetNames>'
-        f"<sheetDataSet>{data}</sheetDataSet></externalBook></externalLink>"
-    )
-
-
-def add_external_link(path: Path, target: str, sheet_names: list[str], cached_cells: dict[str, dict[str, str]] | None = None) -> None:
-    """Attach link [1] to a workbook saved by openpyxl, with every part Excel would write."""
-    link_relationships = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        f'<Relationship Id="rId1" Type="{RELATIONSHIP_TYPES}/externalLinkPath" Target="{target}" TargetMode="External"/>'
-        "</Relationships>"
-    )
-
-    def edit(name: str, text: str) -> str:
-        if name == "xl/workbook.xml":
-            return re.sub(r"(</(?:\w+:)?sheets>)", r'\1<externalReferences><externalReference r:id="rIdLink1"/></externalReferences>', text, count=1)
-        if name == "xl/_rels/workbook.xml.rels":
-            entry = f'<Relationship Id="rIdLink1" Type="{RELATIONSHIP_TYPES}/externalLink" Target="externalLinks/externalLink1.xml"/>'
-            return text.replace("</Relationships>", entry + "</Relationships>")
-        if name == "[Content_Types].xml":
-            entry = f'<Override PartName="/xl/externalLinks/externalLink1.xml" ContentType="{EXTERNAL_LINK_CONTENT_TYPE}"/>'
-            return text.replace("</Types>", entry + "</Types>")
-        return text
-
-    with zipfile.ZipFile(path) as source:
-        entries = {name: source.read(name) for name in source.namelist()}
-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as target_archive:
-        for name, content in entries.items():
-            target_archive.writestr(name, edit(name, content.decode("utf-8")) if name.endswith((".xml", ".rels")) else content)
-        target_archive.writestr("xl/externalLinks/externalLink1.xml", external_link_part(sheet_names, cached_cells or {}))
-        target_archive.writestr("xl/externalLinks/_rels/externalLink1.xml.rels", link_relationships)
-
-
 def single_sheet(name: str, cells: dict[str, str | int]) -> WorkbookBuilder:
     def fill(workbook: Workbook) -> None:
         sheet = workbook.active
@@ -631,3 +584,105 @@ def test_the_log_lists_linked_workbooks_by_number(tmp_path: Path) -> None:
     output, _ = recalculate(build_three_workbook_chain(tmp_path))
 
     assert ("[1]", "middle.xlsx", "found") in log_rows(output)
+
+
+# ---------------------------------------------------------------- found by the stress tests
+
+
+def test_numbers_written_with_a_bare_exponent_are_calculated(tmp_path: Path) -> None:
+    path = build_workbook(tmp_path, single_sheet("Sheet", {"A1": 5, "B1": "=A1*1E2", "C1": '="1E2"&"x"', "D1": "=B1+1.5E1"}))
+
+    output, report = recalculate(path)
+
+    assert cached_values(output, "Sheet") == {"A1": 5, "B1": 500, "C1": "1E2x", "D1": 515}
+    assert report.status is subject.RecalculationStatus.COMPLETE
+    assert "1E2" in cell_xml(output, "B1") and "1E+2" not in cell_xml(output, "B1")
+
+
+def test_a_formula_the_engine_cannot_parse_is_set_aside_and_the_rest_is_calculated(tmp_path: Path) -> None:
+    path = build_workbook(tmp_path, single_sheet("Sheet", {"A1": 5, "B1": "=SUM(A1", "C1": "=A1*2", "D1": "=B1+1"}))
+
+    output, report = recalculate(path)
+
+    assert cached_values(output, "Sheet") == {"A1": 5, "C1": 10}
+    reasons = unsupported_reasons(report)
+    assert reasons["B1"] == {subject.UnsupportedReason.ENGINE_CANNOT_PARSE_FORMULA}
+    assert subject.UnsupportedReason.DEPENDS_ON_UNSUPPORTED_CELL in reasons["D1"]
+    assert "<f>SUM(A1</f>" in cell_xml(output, "B1")
+
+
+def test_overflow_gives_the_error_excel_documents(tmp_path: Path) -> None:
+    cells: dict[str, str | int] = {"A1": "=10^309", "A2": "=10^308", "A3": "=FACT(25)", "A4": "=FACT(171)", "A5": "=FACT(20)"}
+
+    output, _ = recalculate(build_workbook(tmp_path, single_sheet("Sheet", cells)))
+
+    values = cached_values(output, "Sheet")
+    assert values["A1"] == "#NUM!" and values["A4"] == "#NUM!"
+    assert values["A2"] == 1e308
+    assert values["A3"] == float(math.factorial(25))
+    assert values["A5"] == 2432902008176640000
+
+
+def test_functions_that_wrap_around_on_large_integers_are_left_untouched(tmp_path: Path) -> None:
+    output, report = recalculate(build_workbook(tmp_path, single_sheet("Sheet", {"A1": "=FACTDOUBLE(40)", "A2": "=LCM(4,6)"})))
+
+    assert cached_values(output, "Sheet") == {}
+    assert unsupported_reasons(report)["A1"] == {subject.UnsupportedReason.UNVERIFIED_FUNCTION}
+
+
+def test_sheets_whose_names_hold_an_apostrophe_are_left_untouched(tmp_path: Path) -> None:
+    def fill(workbook: Workbook) -> None:
+        front = workbook.active
+        assert front is not None
+        front.title = "Front"
+        odd = workbook.create_sheet("O'Brien")
+        odd["A1"] = 3
+        odd["B1"] = "=A1*2"
+        front["A1"] = "='O''Brien'!A1*2"
+        front["A2"] = "=A1+1"
+        front["A3"] = "=7*2"
+
+    output, report = recalculate(build_workbook(tmp_path, fill))
+
+    assert cached_values(output, "Front") == {"A3": 14}
+    reasons = unsupported_reasons(report)
+    assert subject.UnsupportedReason.SHEET_NAME_WITH_APOSTROPHE in reasons["A1"]
+    assert subject.UnsupportedReason.DEPENDS_ON_UNSUPPORTED_CELL in reasons["A2"]
+
+
+def test_text_positions_are_left_untouched_when_the_workbook_holds_emoji(tmp_path: Path) -> None:
+    cells: dict[str, str | int] = {"A1": "smile \U0001F600", "B1": "=LEN(A1)", "B2": "=UPPER(A1)", "B3": '=LEN("abc")'}
+
+    output, report = recalculate(build_workbook(tmp_path, single_sheet("Sheet", cells)))
+
+    assert cached_values(output, "Sheet") == {"A1": "smile \U0001F600", "B2": "SMILE \U0001F600"}
+    assert unsupported_reasons(report)["B1"] == {subject.UnsupportedReason.TEXT_POSITION_WITH_SUPPLEMENTARY_CHARACTERS}
+
+
+def test_text_positions_are_calculated_when_the_workbook_has_no_emoji(tmp_path: Path) -> None:
+    output, _ = recalculate(build_workbook(tmp_path, single_sheet("Sheet", {"A1": "caf\u00e9 \u4e2d", "B1": "=LEN(A1)"})))
+
+    assert cached_values(output, "Sheet")["B1"] == 6
+
+
+def test_a_result_longer_than_a_cell_can_hold_is_left_untouched(tmp_path: Path) -> None:
+    cells: dict[str, str | int] = {"A1": "x" * 20000, "B1": "=A1&A1", "C1": "=LEN(B1)", "D1": "=LEN(A1)"}
+
+    output, report = recalculate(build_workbook(tmp_path, single_sheet("Sheet", cells)))
+
+    values = cached_values(output, "Sheet")
+    assert "B1" not in values and "C1" not in values and values["D1"] == 20000
+    assert unsupported_reasons(report)["B1"] == {subject.UnsupportedReason.RESULT_TOO_LONG_FOR_A_CELL}
+
+
+def test_an_unreadable_file_is_refused_with_a_message_and_no_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    broken = tmp_path / "broken.xlsx"
+    broken.write_bytes(b"not a workbook")
+    output = tmp_path / "output.xlsx"
+
+    exit_code = subject.main([str(broken), str(output)])
+
+    assert exit_code == subject.EXIT_CODE_UNREADABLE_WORKBOOK
+    assert "cannot recalculate" in capsys.readouterr().err
+    assert not output.exists()
+    assert broken.read_bytes() == b"not a workbook"

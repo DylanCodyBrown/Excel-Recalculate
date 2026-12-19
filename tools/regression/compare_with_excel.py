@@ -27,7 +27,7 @@ import sys
 import tempfile
 import zipfile
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -204,6 +204,9 @@ class RecordingCalculator:
         outcome = subject.FormulasEngineCalculator().calculate(root_path, sheet_names_by_workbook)
         self.graph = outcome.dependency_graph
         return outcome
+
+    def find_unparsable(self, formula_texts: Iterable[str]) -> frozenset[str]:
+        return subject.FormulasEngineCalculator().find_unparsable(formula_texts)
 
 
 def saved_by_microsoft_excel(path: Path) -> bool:
