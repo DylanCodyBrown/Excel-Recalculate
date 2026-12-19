@@ -26,12 +26,15 @@ import subprocess
 import sys
 import time
 import zipfile
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.workbook.defined_name import DefinedName
+from openpyxl.utils.cell import coordinate_to_tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.link_parts import add_external_link  # noqa: E402
@@ -70,7 +73,11 @@ class CaseResult:
     def verdict(self, expect_failure: bool) -> str:
         if expect_failure:
             return "PASS (refused cleanly)" if self.exit_code != 0 and not self.wrong else "FAIL"
-        return "PASS" if self.exit_code == 0 and not self.wrong else "FAIL"
+        if self.exit_code != 0 or self.wrong:
+            return "FAIL"
+        if self.formulas and not self.written:
+            return "LEFT UNTOUCHED"  # nothing wrong was written; the note says why
+        return "PASS"
 
 
 # ---------------------------------------------------------------------------
@@ -424,10 +431,13 @@ def read_values(path: Path, wanted: Expected) -> dict[tuple[str, str], object]:
     try:
         found: dict[tuple[str, str], object] = {}
         for sheet_name in {sheet for sheet, _ in wanted}:
-            worksheet = loaded[sheet_name]
-            for (sheet, coordinate) in wanted:
-                if sheet == sheet_name:
-                    found[(sheet, coordinate)] = worksheet[coordinate].value
+            coordinates = {coordinate for sheet, coordinate in wanted if sheet == sheet_name}
+            last_row = max(coordinate_to_tuple(coordinate)[0] for coordinate in coordinates)
+            for row in loaded[sheet_name].iter_rows(max_row=last_row):  # one pass: read-only sheets rescan on random access
+                for cell in row:
+                    coordinate = getattr(cell, "coordinate", None)
+                    if coordinate in coordinates:
+                        found[(sheet_name, coordinate)] = cell.value
         return found
     finally:
         loaded.close()
@@ -471,6 +481,11 @@ def short(value: object) -> str:
     return text if len(text) <= 60 else f"{text[:40]}... ({len(text)} characters)"
 
 
+def most_common_reason(report: dict[str, Any]) -> str:
+    reasons = Counter(reason for item in report.get("unsupported_formulas", []) for reason in item.get("reasons", []))
+    return reasons.most_common(1)[0][0] if reasons else ""
+
+
 def run_case(tool: Path, name: str, build: Callable[[Path], BuiltCase], work_folder: Path, memory_megabytes: int) -> tuple[CaseResult, bool]:
     folder = work_folder / name.replace(" ", "-")
     folder.mkdir(parents=True, exist_ok=True)
@@ -482,6 +497,7 @@ def run_case(tool: Path, name: str, build: Callable[[Path], BuiltCase], work_fol
     if report_path.exists():
         report = json.loads(report_path.read_text())
         result.formulas, result.written, result.untouched = report["formula_count"], report["written_cell_count"], report["unsupported_formula_count"]
+        result.note = result.note or most_common_reason(report)
     output = folder / "output.xlsx"
     result.checked, result.not_written, result.wrong = check_values(built, output) if result.exit_code == 0 else (0, 0, [])
     if built.inputs.read_bytes() != original:
@@ -495,10 +511,15 @@ def cases() -> Iterator[tuple[str, Callable[[Path], BuiltCase]]]:
     yield "lookup 5 megabytes", lambda folder: lookup_report(folder, 120_000, 2_000, whole_columns=False)
     yield "lookup 15 megabytes", lambda folder: lookup_report(folder, 360_000, 3_000, whole_columns=False)
     yield "lookup 25 megabytes", lambda folder: lookup_report(folder, 600_000, 4_000, whole_columns=False)
+    yield "lookup 20 megabytes", lambda folder: lookup_report(folder, 800_000, 4_000, whole_columns=False)
     yield "lookup 40 megabytes", lambda folder: lookup_report(folder, 1_000_000, 5_000, whole_columns=False)
     yield "lookup whole columns", lambda folder: lookup_report(folder, 120_000, 2_000, whole_columns=True)
+    yield "50,000 formulas", lambda folder: many_small_formulas(folder, 50_000)
+    yield "80,000 formulas", lambda folder: many_small_formulas(folder, 80_000)
+    yield "100,000 formulas", lambda folder: many_small_formulas(folder, 100_000)
     yield "200,000 formulas", lambda folder: many_small_formulas(folder, 200_000)
     yield "1,000,000 formulas", lambda folder: many_small_formulas(folder, 1_000_000)
+    yield "chain 20,000 deep", lambda folder: deep_chain(folder, 20_000)
     yield "chain 100,000 deep", lambda folder: deep_chain(folder, 100_000)
     yield "sum over 1,000,000 cells", lambda folder: wide_fan_in(folder, 1_000_000)
     yield "extreme numbers", extreme_numbers

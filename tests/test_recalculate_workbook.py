@@ -746,3 +746,31 @@ def test_formulas_nothing_refers_to_are_still_calculated(tmp_path: Path) -> None
     assert cached_values(output, "Front") == {"A1": 42}
     assert cached_values(output, "Unused")["B2000"] == 2001
     assert report.status is subject.RecalculationStatus.COMPLETE
+
+
+def run_out_of_memory(*_: object) -> object:
+    raise MemoryError
+
+
+def test_when_the_engine_runs_out_of_memory_formulas_are_left_untouched_and_logged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(subject, "engine_model_for", run_out_of_memory)
+
+    output, report = recalculate(build_workbook(tmp_path, single_sheet("Sheet", {"A1": 2, "B1": "=A1*2"})))
+
+    assert unsupported_reasons(report)["B1"] == {subject.UnsupportedReason.NOT_ENOUGH_MEMORY}
+    assert formulas_of(output)["Sheet!B1"] == "=A1*2"
+    assert "B1" not in cached_values(output, "Sheet")
+
+
+def test_running_out_of_memory_anywhere_else_exits_with_a_message_and_no_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = build_workbook(tmp_path, single_sheet("Sheet", {"A1": "=1+1"}))
+    output = tmp_path / "output.xlsx"
+    monkeypatch.setattr(subject.OpenpyxlWorkbookReader, "read", run_out_of_memory)
+
+    exit_code = subject.main([str(source), str(output)])
+
+    assert exit_code == subject.EXIT_CODE_NOT_ENOUGH_MEMORY
+    assert "more memory" in capsys.readouterr().err
+    assert not output.exists()

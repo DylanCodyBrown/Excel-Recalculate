@@ -38,6 +38,7 @@ Running it twice on the same input gives byte-identical output.
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import logging
 import math
@@ -161,6 +162,7 @@ class UnsupportedReason(Enum):
     WHAT_IF_DATA_TABLE = "is a what-if data table"
     DATE_SYSTEM_1904 = "workbook uses the 1904 date system"
     ENGINE_COULD_NOT_LOAD_WORKBOOK = "the calculation engine could not load the workbook"
+    NOT_ENOUGH_MEMORY = "the workbook needs more memory than this process may use"
     CALCULATION_FAILED = "the calculation engine produced no usable result"
     ENGINE_CANNOT_PARSE_FORMULA = "the calculation engine cannot parse this formula"
     SHEET_NAME_WITH_APOSTROPHE = "is on, or refers to, a sheet whose name contains an apostrophe (the engine cannot read such sheets)"
@@ -248,6 +250,10 @@ class WorkbookNotCalculable(Exception):
 
 class FormulaNotParsable(WorkbookNotCalculable):
     """The engine stopped loading because it could not parse a formula."""
+
+
+class NotEnoughMemory(WorkbookNotCalculable):
+    """The engine needed more memory than the process may use."""
 
 
 def coordinates_in_range(cell_range: str) -> tuple[str, ...]:
@@ -1015,13 +1021,20 @@ class FormulasEngineCalculator:
 
         _silence_engine_logging()
         try:
-            with _engine_progress_bars_disabled(), _engine_corrections():
-                model = constant_range_model().from_ranges(*engine_names_of(request)).finish(complete=False)
-                solution = model.calculate()
+            return self._calculate(request)
         except formulas.errors.FormulaError as error:
             raise FormulaNotParsable(f"{type(error).__name__}: {error}") from error
+        except MemoryError:
+            pass  # raised below, outside this handler, so nothing keeps the half-built model alive
         except Exception as error:  # the engine raises many unrelated types
             raise WorkbookNotCalculable(f"{type(error).__name__}: {error}") from error
+        gc.collect()
+        raise NotEnoughMemory("the calculation engine ran out of memory")
+
+    def _calculate(self, request: CalculationRequest) -> CalculationOutcome:
+        with _engine_progress_bars_disabled(), _engine_corrections():
+            model = engine_model_for(request).from_ranges(*engine_names_of(request)).finish(complete=False)
+            solution = model.calculate()
         translator = EngineKeyTranslator.for_workbooks(request.sheet_names_by_workbook, request.wanted_cells)
         return CalculationOutcome(
             values=self._values_from(solution, translator),
@@ -1062,12 +1075,24 @@ class FormulasEngineCalculator:
 
 
 def engine_names_of(request: CalculationRequest) -> tuple[str, ...]:
-    """Engine names of the starting cells, for example '[/folder/workbook-1.xlsx]Sheet''s'!A1."""
-    folder = request.root_path.parent
+    """Starting cells spelled exactly as the engine spells the references it finds, for example
+    '[workbook-1.xlsx]SHEET'!A1 (file name relative to the model's base folder, sheet in upper case).
+
+    The engine remembers which names it has loaded by their spelling. A starting cell
+    spelled any other way (with the full path, say) is compiled a second time when a
+    formula refers to it: 22,500 compilations instead of 15,000 for 10,000 formulas.
+    """
     return tuple(
-        "'[%s]%s'!%s" % (folder / cell.workbook, cell.address.sheet_name.replace("'", "''"), cell.address.coordinate)
+        "'[%s]%s'!%s" % (cell.workbook, cell.address.sheet_name.upper().replace("'", "''"), cell.address.coordinate)
         for cell in request.starting_cells
     )
+
+
+def engine_model_for(request: CalculationRequest) -> Any:  # the engine is untyped
+    """A model that reads every workbook from the staging folder (ExcelModel.basedir)."""
+    model = constant_range_model()
+    model.basedir = str(request.root_path.parent)
+    return model
 
 
 ENGINE_CONSTANT_DATA_TYPES = frozenset({"n", "s", "b"})  # openpyxl data types: number, text, logical
@@ -2221,8 +2246,9 @@ class WorkbookRecalculator:
         return EnginePreparation(set_aside=set_aside, repair_exponents=preparation.repair_exponents)
 
     def _give_up(self, root: CheckedMember, error: WorkbookNotCalculable) -> None:
+        reason = UnsupportedReason.NOT_ENOUGH_MEMORY if isinstance(error, NotEnoughMemory) else UnsupportedReason.ENGINE_COULD_NOT_LOAD_WORKBOOK
         for cell in root.contents.formula_cells:
-            root.unsupported.add(cell.address, UnsupportedReason.ENGINE_COULD_NOT_LOAD_WORKBOOK, {str(error)[:200]})
+            root.unsupported.add(cell.address, reason, {str(error)[:200]})
 
     def _reliable_results(self, checked: list[CheckedMember], calculation: CalculationOutcome) -> ReliableResults:
         root = checked[0]
@@ -2412,6 +2438,7 @@ def print_summary(report: RecalculationReport) -> None:
 
 UNREADABLE_WORKBOOK_ERRORS = (zipfile.BadZipFile, WorkbookNotCalculable, KeyError, ElementTree.ParseError, UnicodeDecodeError, OSError)
 EXIT_CODE_UNREADABLE_WORKBOOK = 2
+EXIT_CODE_NOT_ENOUGH_MEMORY = 3
 
 
 def main(arguments: list[str]) -> int:
@@ -2421,6 +2448,10 @@ def main(arguments: list[str]) -> int:
     except UNREADABLE_WORKBOOK_ERRORS as error:
         print(f"cannot recalculate {options.input}: {type(error).__name__}: {error}", file=sys.stderr)
         return EXIT_CODE_UNREADABLE_WORKBOOK
+    except MemoryError:
+        pass  # reported below, outside this handler, so the memory it held is released first
+    print(f"cannot recalculate {options.input}: it needs more memory than this process may use; nothing was written", file=sys.stderr)
+    return EXIT_CODE_NOT_ENOUGH_MEMORY
 
 
 def recalculate_from_command_line(options: argparse.Namespace) -> int:
