@@ -306,14 +306,19 @@ NOW, TODAY, RAND) are excluded from the comparison and listed separately.
 
 ## Backlog
 
-1. **Calculate upstream workbooks first (requested 2026-12-19).** Detect linked
-   source workbooks from the external link parts, calculate them first (recursively,
-   with cycle detection), then calculate the downstream workbook with the source
-   values loaded. The `formulas` engine can load several workbooks into one model,
-   so this builds on it rather than on new code.
+1. ~~Calculate upstream workbooks first~~ (done: the linked-workbook chain).
 2. Translate Excel table references to ordinary ranges for calculation only.
 3. Look-alike workbook generator (decision 1) and an independent check against a
    copy saved by desktop Excel.
-4. Measure memory and time at 5, 15 and 25 megabytes on the Flex Consumption plan.
+4. ~~Measure memory and time at 5, 15 and 25 megabytes~~ (done under imitated
+   Flex Consumption limits; see research findings section 12). Still to do: one run
+   on a real 4,096 megabyte instance.
 5. File store adapters (local disk, Server Message Block) and the queue-triggered
    Function App entry point around `WorkbookRecalculator`.
+6. Raise the formula ceiling (about 80,000 at 4,096 megabytes): the engine keeps
+   about 37 kilobytes per formula. Options: compile identical relative formulas
+   once, or calculate a very large workbook in parts.
+7. Run the regression against the GRID-is spreadsheet-benchmark workbooks saved by
+   Excel to widen the verified function list, and measure how often Excel's
+   near-zero compensation changes a written value (Microsoft's example,
+   1.333+1.225-1.333-1.225, is 0 in Excel; the engine gives about -2.2E-16).

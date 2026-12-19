@@ -196,6 +196,46 @@ override for untyped imports.
 
 ---
 
+## 12. Stress and performance findings (2026-12-19, verified by running it)
+
+Measured by `tools/stress/stress_test.py` with the tool in its own process,
+4,096 megabytes of address space, 2 cores and a 30-minute timeout. Full table in
+the README.
+
+- **Loading.** `ExcelModel().loads()` compiles every cell of every sheet: 20,000
+  rows and 200 lookups took 117 seconds to calculate and 848 megabytes. Starting
+  from the root's formula cells with `from_ranges` (documented in the package
+  README) and loading a range of constants as one block brought that to 3 seconds
+  and 215 megabytes.
+- **Spelling of names.** The engine remembers loaded names by their spelling. Start
+  names must look like `'[workbook-1.xlsx]SHEET'!A1` with `ExcelModel.basedir` set
+  to the folder; with the full path, cells were compiled twice (22,500 compilations
+  for 15,000 cells).
+- **Function table cache.** `formulas.functions.get_functions` is wrapped in
+  `functools.lru_cache`. A replacement placed in a submodule's `FUNCTIONS` table is
+  ignored if the table was built earlier in the process, and the first
+  replacement stays in use afterwards. `_engine_corrections` clears the cache on
+  entry and exit. Before the fix, one run of the loading comparison slowed to a
+  stall at 1.7 gigabytes.
+- **Per-call range preparation.** MATCH, VLOOKUP, HLOOKUP and the SUMIFS family
+  re-prepared the whole range on every call (type of every cell, lower-cased copy,
+  empty-cell replacement, one Python call per cell for a condition). Preparing each
+  range once per calculation, and testing a condition once per distinct value,
+  took the 120,000-row lookup case from 225 to 89 seconds.
+- **Memory per formula.** About 37 kilobytes in the engine's graph, whatever the
+  formula. Releasing the engine's cell and workbook objects after loading freed
+  nothing measurable. Ceiling at 4,096 megabytes: about 80,000 formulas.
+- **Memory per data cell.** About 850 megabytes per million filled cells (the
+  engine reads each workbook whole with openpyxl). Files unpack to about 10 times
+  their size; 157 unpacked megabytes peaked at 3,150 megabytes, 261 ran out.
+- **Running out of memory.** `MemoryError` inside the engine is caught; the model
+  is released (the exception is raised outside the handler so no frame keeps it)
+  and the formulas are left untouched. One process serving 25 requests stayed at
+  about 150 megabytes.
+- **Flex Consumption concurrency (Microsoft: *Concurrency in Azure Functions*).**
+  HTTP triggers in Python apps default to one request per instance at every
+  instance size. Queue triggers default to `batchSize` 16; set it to 1.
+
 ## Not yet verified (must be checked before relying on it)
 
 1. INDEX/MATCH referencing a **closed** source workbook returns correct values
@@ -206,6 +246,7 @@ override for untyped imports.
    with desktop Excel.
 3. SUMIFS / COUNTIFS accuracy: only one Excel-saved sample cell so far.
 4. Circular-reference solving versus Excel's iterative calculation settings.
-5. Memory and time of the `formulas` engine on large workbooks (not yet measured).
+5. Memory and time on large workbooks: measured, see section 12. Not yet measured
+   on a real Flex Consumption instance; the stress harness only imitates its limits.
 6. Amazon FSx specifics (authentication mode, signing and encryption
    requirements) were not checked against Amazon's documentation yet.

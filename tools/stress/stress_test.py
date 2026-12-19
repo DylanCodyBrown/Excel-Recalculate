@@ -73,6 +73,8 @@ class CaseResult:
     def verdict(self, expect_failure: bool) -> str:
         if expect_failure:
             return "PASS (refused cleanly)" if self.exit_code != 0 and not self.wrong else "FAIL"
+        if self.exit_code != 0 and "WorkbookTooLarge" in self.note and not self.wrong:
+            return "REFUSED (too large)"  # refused in under a second instead of running out of memory
         if self.exit_code != 0 or self.wrong:
             return "FAIL"
         if self.formulas and not self.written:
@@ -360,7 +362,7 @@ def corrupt_input(folder: Path, kind: str) -> BuiltCase:
 
 
 def zip_bomb(folder: Path) -> BuiltCase:
-    """A sheet part that inflates to about 1.5 gigabytes of blank-cell markup."""
+    """A sheet part that inflates to about 1.2 gigabytes of blank-cell markup."""
     path = folder / "input.xlsx"
     deep_chain(folder, 10)
     healthy = folder / "input.xlsx"
@@ -380,7 +382,7 @@ def zip_bomb(folder: Path) -> BuiltCase:
             for row in range(100, 100 + rows_needed):
                 stream.write(padding_row.format(r=row).encode())
             stream.write(sheet[sheet.index("</sheetData>"):].encode())
-    return BuiltCase(path, {("Chain", "A10"): 10})
+    return BuiltCase(path, {}, expect_failure=True)  # over the default size limit: refused before reading
 
 
 # ---------------------------------------------------------------------------
@@ -533,7 +535,7 @@ def cases() -> Iterator[tuple[str, Callable[[Path], BuiltCase]]]:
     yield "corrupt empty file", lambda folder: corrupt_input(folder, "empty file")
     yield "corrupt no workbook", lambda folder: corrupt_input(folder, "zip without workbook")
     yield "corrupt legacy xls", lambda folder: corrupt_input(folder, "legacy xls renamed")
-    yield "zip bomb 1.5 gigabytes", zip_bomb
+    yield "inflates to 1.2 gigabytes", zip_bomb
 
 
 def main() -> int:
