@@ -868,3 +868,133 @@ def test_formulas_filled_down_share_one_compiled_graph(tmp_path: Path) -> None:
 
     assert isinstance(model, formulas.ExcelModel)
     assert model.formula_shapes.shared_count == 29
+
+
+# ---------------------------------------------------------------- Excel tables (structured references)
+
+
+SALES_TABLE = subject.ExcelTable(
+    name="Sales",
+    sheet_name="Sales Data",
+    first_row=1,
+    last_row=5,
+    first_column=1,
+    last_column=4,
+    header_row_count=1,
+    totals_row_count=1,
+    column_names=("Region", "Price", "Quantity", "Amount #"),
+)
+
+
+def translated(formula_text: str, coordinate: str = "H3", sheet_name: str = "Sales Data") -> str:
+    translator = subject.StructuredReferenceTranslator((SALES_TABLE,))
+    return translator.translate(formula_text, subject.CellAddress(sheet_name, coordinate))
+
+
+@pytest.mark.parametrize(
+    ("formula_text", "expected"),
+    [
+        ("=SUM(Sales[Price])", "=SUM('Sales Data'!$B$2:$B$4)"),
+        ("=SUM(sales[Price])", "=SUM('Sales Data'!$B$2:$B$4)"),
+        ("=Sales[[#This Row],[Price]]*2", "='Sales Data'!$B3*2"),
+        ("=Sales[[#This Row],[Price]:[Quantity]]", "='Sales Data'!$B3:$C3"),
+        ("=ROWS(Sales[#All])", "=ROWS('Sales Data'!$A$1:$D$5)"),
+        ("=ROWS(Sales[#Data])", "=ROWS('Sales Data'!$A$2:$D$4)"),
+        ("=Sales[#Headers]", "='Sales Data'!$A$1:$D$1"),
+        ("=Sales[#Totals]", "='Sales Data'!$A$5:$D$5"),
+        ("=Sales[[#Headers],[Region]:[Quantity]]", "='Sales Data'!$A$1:$C$1"),
+        ("=Sales[[#Headers],[#Data],[Price]]", "='Sales Data'!$B$1:$B$4"),
+        ("=Sales[[#Data],[#Totals],[Price]]", "='Sales Data'!$B$2:$B$5"),
+        ("=Sales[[#All],[Quantity]:[Price]]", "='Sales Data'!$B$1:$C$5"),
+        ("=Sales[ [#Totals], [Price] ]", "='Sales Data'!$B$5"),
+        ("=SUM(Sales[[Amount '#]])", "=SUM('Sales Data'!$D$2:$D$4)"),
+        ('=IF(A1="Sales[Price]",Sales[Price],0)', "=IF(A1=\"Sales[Price]\",'Sales Data'!$B$2:$B$4,0)"),
+        ("=A1+'Other [x]'!B2", "=A1+'Other [x]'!B2"),
+    ],
+)
+def test_structured_references_become_the_ranges_excel_documents(formula_text: str, expected: str) -> None:
+    assert translated(formula_text) == expected
+
+
+@pytest.mark.parametrize(
+    ("formula_text", "coordinate", "reason"),
+    [
+        ("=Sales[Missing]", "H3", "no column named Missing"),
+        ("=Unknown[Price]", "H3", "no table named Unknown"),
+        ("=Sales[]", "H3", "Sales[]"),
+        ("=Sales[[#This Row],[Price]]", "H5", "outside the data rows"),
+        ("=Sales[[#This Row],[Price]]", "H1", "outside the data rows"),
+        ("=Sales[[#All],[#Data]]", "H3", "cannot be combined"),
+        ("=Sales[#this row]", "H3", "#this row"),
+        ("=SUM(Sales[Price]:B9)", "H3", "next to a range operator"),
+        ("=[1]!Sales[Price]", "H3", "another workbook"),
+        ("=Sales[Price", "H3", "unclosed"),
+    ],
+)
+def test_structured_references_not_verified_are_refused_with_the_reason(formula_text: str, coordinate: str, reason: str) -> None:
+    with pytest.raises(subject.TableReferenceNotTranslatable, match=re.escape(reason)):
+        translated(formula_text, coordinate)
+
+
+def test_headers_or_totals_of_a_table_without_them_are_refused() -> None:
+    no_totals = subject.StructuredReferenceTranslator((subject.ExcelTable("T", "S", 1, 3, 1, 1, 1, 0, ("A",)),))
+    no_headers = subject.StructuredReferenceTranslator((subject.ExcelTable("T", "S", 1, 3, 1, 1, 0, 0, ("A",)),))
+
+    with pytest.raises(subject.TableReferenceNotTranslatable, match="no totals row"):
+        no_totals.translate("=T[#Totals]", subject.CellAddress("S", "B1"))
+    with pytest.raises(subject.TableReferenceNotTranslatable, match="no header row"):
+        no_headers.translate("=T[[#Headers],[A]]", subject.CellAddress("S", "B1"))
+    assert no_headers.translate("=SUM(T[A])", subject.CellAddress("S", "B1")) == "=SUM('S'!$A$1:$A$3)"
+
+
+def test_a_column_whose_saved_name_holds_an_escaped_character_is_refused() -> None:
+    table = subject.ExcelTable("T", "S", 1, 3, 1, 1, 1, 0, ("Two_x000a_Lines",))
+    translator = subject.StructuredReferenceTranslator((table,))
+
+    with pytest.raises(subject.TableReferenceNotTranslatable, match="escaped character"):
+        translator.translate("=SUM(T[Two_x000a_Lines])", subject.CellAddress("S", "B1"))
+
+
+def test_a_formula_without_table_references_is_returned_unchanged() -> None:
+    assert translated("=[1]Sheet1!A1+SUM(B1:B3)") == "=[1]Sheet1!A1+SUM(B1:B3)"
+
+
+def build_sales_table(workbook: Workbook) -> None:
+    from openpyxl.worksheet.table import Table
+
+    sheet = workbook.active
+    assert sheet is not None
+    sheet.title = "Sales Data"
+    sheet.append(["Region", "Price", "Quantity", "Amount #"])
+    for region, price, quantity in (("North", 2, 10), ("South", 3, 5), ("North", 4, 1)):
+        sheet.append([region, price, quantity, "=Sales[[#This Row],[Price]]*Sales[[#This Row],[Quantity]]"])
+    sheet.append(["Total", None, None, "=SUM(Sales[[Amount '#]])"])
+    sheet.add_table(Table(displayName="Sales", ref="A1:D5", totalsRowCount=1))
+    front = workbook.create_sheet("Front")
+    front["B1"] = "=SUMIFS(Sales[[Amount '#]],Sales[Region],\"North\")"
+    front["B2"] = '=INDEX(Sales[Price],MATCH("South",Sales[Region],0))'
+    front["B3"] = "=COLUMNS(Sales[[#Headers],[Region]:[Quantity]])"
+    front["B4"] = "=ROWS(Sales[#All])"
+    front["B5"] = "=SUM(Sales[[#Data],[#Totals],[Amount '#]])"
+    front["B6"] = "=Sales[Missing]"
+
+
+def test_the_reader_finds_each_table_with_its_place_and_columns(tmp_path: Path) -> None:
+    contents = subject.OpenpyxlWorkbookReader().read(build_workbook(tmp_path, build_sales_table).read_bytes())
+
+    assert contents.excel_tables == (SALES_TABLE,)
+
+
+def test_formulas_with_table_references_are_calculated_and_kept(tmp_path: Path) -> None:
+    input_path = build_workbook(tmp_path, build_sales_table)
+
+    output, report = recalculate(input_path)
+
+    data = cached_values(output, "Sales Data")
+    front = cached_values(output, "Front")
+    assert [data["D2"], data["D3"], data["D4"], data["D5"]] == [20, 15, 4, 39]
+    assert [front["B1"], front["B2"], front["B3"], front["B4"], front["B5"]] == [24, 3, 3, 5, 78]
+    assert unsupported_reasons(report) == {"B6": {subject.UnsupportedReason.EXCEL_TABLE_REFERENCE}}
+    assert "B6" not in front
+    workbook_formulas = {key: value for key, value in formulas_of(output).items() if not key.startswith("_CalculationLog!")}
+    assert workbook_formulas == formulas_of(input_path)

@@ -38,6 +38,7 @@ Running it twice on the same input gives byte-identical output.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import functools
 import gc
 import json
@@ -150,6 +151,7 @@ class WorkbookContents:
     defined_names: tuple[DefinedName, ...]
     uses_1904_date_system: bool
     contains_supplementary_characters: bool = False
+    excel_tables: tuple[ExcelTable, ...] = ()
 
 
 class UnsupportedReason(Enum):
@@ -439,6 +441,313 @@ def normalize_function_name(raw_name: str) -> str:
     return name
 
 
+# ---------------------------------------------------------------------------
+# Excel tables: structured references become the plain ranges they stand for
+# ---------------------------------------------------------------------------
+#
+# The rules follow Microsoft's "Using structured references with Excel tables":
+# a table name alone is the data rows; #All, #Data, #Headers and #Totals name
+# parts of the table; #This Row is the formula's own row and combines with no
+# other item; ' escapes [ ] # ' @ in a column name. Excel saves #This Row in
+# the file, never its @ shorthand. Anything else is refused, never guessed.
+
+THIS_ROW = "#This Row"
+SPECIAL_ITEMS = frozenset({"#All", "#Data", "#Headers", "#Totals", THIS_ROW})
+SPANNED_ITEMS: Mapping[frozenset[str], tuple[str, str]] = {
+    frozenset(): ("#Data", "#Data"),
+    frozenset({"#Data"}): ("#Data", "#Data"),
+    frozenset({"#All"}): ("#All", "#All"),
+    frozenset({"#Headers"}): ("#Headers", "#Headers"),
+    frozenset({"#Totals"}): ("#Totals", "#Totals"),
+    frozenset({"#Headers", "#Data"}): ("#Headers", "#Data"),
+    frozenset({"#Data", "#Totals"}): ("#Data", "#Totals"),
+}
+TABLE_NAME_BEFORE_BRACKET = re.compile(r"[A-Za-z_\\][\w.\\]*(?=\[)")
+WORD_CHARACTER = re.compile(r"[\w.\\]")
+ESCAPED_CHARACTER_IN_SAVED_TEXT = re.compile(r"_x[0-9A-Fa-f]{4}_")
+ESCAPE_IN_COLUMN_NAME = re.compile(r"'(.)", re.DOTALL)
+
+
+class TableReferenceNotTranslatable(Exception):
+    """A structured reference whose meaning is not verified; the formula is left untouched."""
+
+
+@dataclass(frozen=True)
+class RowSpan:
+    top: int
+    bottom: int
+    follows_formula_row: bool = False  # #This Row: a relative row, so shared copies move with their own row
+
+
+@dataclass(frozen=True)
+class ExcelTable:
+    """An Excel table as its table part saves it; first_row to last_row covers headers, data and totals."""
+
+    name: str
+    sheet_name: str
+    first_row: int
+    last_row: int
+    first_column: int
+    last_column: int
+    header_row_count: int
+    totals_row_count: int
+    column_names: tuple[str, ...]
+
+    def rows_of(self, items: frozenset[str], formula_row: int) -> RowSpan:
+        if items == {THIS_ROW}:
+            return self._this_row(formula_row)
+        if items not in SPANNED_ITEMS:
+            raise TableReferenceNotTranslatable(f"the special items {', '.join(sorted(items))} cannot be combined")
+        top_item, bottom_item = SPANNED_ITEMS[items]
+        return RowSpan(self._top_of(top_item), self._bottom_of(bottom_item))
+
+    def columns_between(self, first_name: str | None, last_name: str | None) -> tuple[int, int]:
+        if first_name is None or last_name is None:
+            return self.first_column, self.last_column
+        positions = sorted((self._column_of(first_name), self._column_of(last_name)))
+        return positions[0], positions[1]
+
+    def _this_row(self, formula_row: int) -> RowSpan:
+        if not self._first_data_row() <= formula_row <= self._last_data_row():
+            raise TableReferenceNotTranslatable(f"#This Row in row {formula_row} is outside the data rows (Excel gives #VALUE!)")
+        return RowSpan(formula_row, formula_row, follows_formula_row=True)
+
+    def _top_of(self, item: str) -> int:
+        if item in ("#Headers", "#Totals"):
+            return self._checked_row(item)
+        return self.first_row if item == "#All" else self._first_data_row()
+
+    def _bottom_of(self, item: str) -> int:
+        if item in ("#Headers", "#Totals"):
+            return self._checked_row(item)
+        return self.last_row if item == "#All" else self._last_data_row()
+
+    def _checked_row(self, item: str) -> int:
+        """The single header or totals row; Excel gives #REF! when the table has none."""
+        if item == "#Headers" and self.header_row_count != 1:
+            raise TableReferenceNotTranslatable(f"table {self.name} has no header row (Excel gives #REF!)")
+        if item == "#Totals" and self.totals_row_count != 1:
+            raise TableReferenceNotTranslatable(f"table {self.name} has no totals row (Excel gives #REF!)")
+        return self._header_row() if item == "#Headers" else self._totals_row()
+
+    def _header_row(self) -> int:
+        return self.first_row
+
+    def _totals_row(self) -> int:
+        return self.last_row
+
+    def _first_data_row(self) -> int:
+        return self.first_row + self.header_row_count
+
+    def _last_data_row(self) -> int:
+        return self.last_row - self.totals_row_count
+
+    def _column_of(self, column_name: str) -> int:
+        if column_name not in self.column_names:
+            raise TableReferenceNotTranslatable(f"table {self.name} has no column named {column_name}")
+        if ESCAPED_CHARACTER_IN_SAVED_TEXT.search(column_name):
+            raise TableReferenceNotTranslatable(f"column {column_name} is saved with an escaped character")
+        return self.first_column + self.column_names.index(column_name)
+
+
+@dataclass(frozen=True)
+class TableSpecifier:
+    """What follows the table name: special items and an optional span of columns."""
+
+    items: frozenset[str]
+    first_column: str | None = None
+    last_column: str | None = None
+
+
+def parse_table_specifier(content: str) -> TableSpecifier:
+    """Parse the text between a table name's outer brackets."""
+    if content.lstrip(" ").startswith("["):
+        return _specifier_of_list(_elements_of_list(content))
+    if content == "":
+        raise TableReferenceNotTranslatable("an empty specifier is not documented")
+    if content.startswith("#"):
+        return TableSpecifier(frozenset({_special_item(content)}))
+    name = unescape_column_name(content)
+    return TableSpecifier(frozenset(), name, name)
+
+
+def _elements_of_list(content: str) -> list[tuple[str, ...]]:
+    """Comma-separated elements; each is one bracketed part, or two joined by the range operator."""
+    elements: list[tuple[str, ...]] = []
+    current: list[str] = []
+    position = 0
+    while True:
+        part, position = _bracketed_part(content, _after_spaces(content, position))
+        current.append(part)
+        position = _after_spaces(content, position)
+        if position == len(content):
+            elements.append(tuple(current))
+            return elements
+        separator = content[position]
+        position += 1
+        if separator == ",":
+            elements.append(tuple(current))
+            current = []
+        elif separator != ":":
+            raise TableReferenceNotTranslatable(f"unexpected {separator!r} between specifiers")
+
+
+def _bracketed_part(content: str, position: int) -> tuple[str, int]:
+    if position >= len(content) or content[position] != "[":
+        raise TableReferenceNotTranslatable("a specifier inside brackets was expected")
+    end = closing_bracket(content, position)
+    return content[position + 1 : end], end + 1
+
+
+def _after_spaces(content: str, position: int) -> int:
+    while position < len(content) and content[position] == " ":
+        position += 1
+    return position
+
+
+def _specifier_of_list(elements: list[tuple[str, ...]]) -> TableSpecifier:
+    items = frozenset(_special_item(element[0]) for element in elements if len(element) == 1 and element[0].startswith("#"))
+    columns = [element for element in elements if not (len(element) == 1 and element[0].startswith("#"))]
+    if len(columns) > 1 or any(len(column) > 2 for column in columns):
+        raise TableReferenceNotTranslatable("more than one span of columns is not documented")
+    if not columns:
+        return TableSpecifier(items)
+    names = [unescape_column_name(part) for part in columns[0]]
+    return TableSpecifier(items, names[0], names[-1])
+
+
+def _special_item(text: str) -> str:
+    if text not in SPECIAL_ITEMS:
+        raise TableReferenceNotTranslatable(f"{text} is not a special item Excel saves")
+    return text
+
+
+def unescape_column_name(text: str) -> str:
+    return ESCAPE_IN_COLUMN_NAME.sub(r"\1", text)
+
+
+def closing_bracket(text: str, open_position: int) -> int:
+    """Position of the ] matching the [ at open_position; ' makes the next character plain."""
+    depth = 0
+    position = open_position
+    while position < len(text):
+        character = text[position]
+        if character == "'":
+            position += 2
+            continue
+        if character == "[":
+            depth += 1
+        elif character == "]":
+            depth -= 1
+            if depth == 0:
+                return position
+        position += 1
+    raise TableReferenceNotTranslatable("a structured reference has an unclosed [")
+
+
+def quoted_end(text: str, start: int) -> int:
+    """Position just past a quoted text or sheet name starting at start; a doubled quote stays inside."""
+    quote = text[start]
+    position = start + 1
+    while position < len(text):
+        if text[position] == quote and text[position + 1 : position + 2] != quote:
+            return position + 1
+        position += 2 if text[position] == quote else 1
+    return len(text)
+
+
+@dataclass(frozen=True)
+class TableReferenceFound:
+    """A table name and its bracketed specifier, as found in a formula."""
+
+    name: str
+    content: str
+    character_before: str
+    character_after: str
+
+    def text(self) -> str:
+        return f"{self.name}[{self.content}]"
+
+
+def replace_table_references(formula_text: str, replace: Callable[[TableReferenceFound], str]) -> str:
+    """Replace every Table[...] outside quoted text and quoted sheet names."""
+    pieces: list[str] = []
+    position = 0
+    while position < len(formula_text):
+        if formula_text[position] in "\"'":
+            end = quoted_end(formula_text, position)
+            pieces.append(formula_text[position:end])
+            position = end
+            continue
+        name = _table_name_at(formula_text, position)
+        if name is None:
+            pieces.append(formula_text[position])
+            position += 1
+            continue
+        end = closing_bracket(formula_text, name.end()) + 1
+        before = formula_text[position - 1] if position else ""
+        after = formula_text[end : end + 1]
+        pieces.append(replace(TableReferenceFound(name.group(0), formula_text[name.end() + 1 : end - 1], before, after)))
+        position = end
+    return "".join(pieces)
+
+
+def _table_name_at(formula_text: str, position: int) -> re.Match[str] | None:
+    if position and WORD_CHARACTER.match(formula_text[position - 1]):
+        return None
+    return TABLE_NAME_BEFORE_BRACKET.match(formula_text, position)
+
+
+class StructuredReferenceTranslator:
+    """Writes each structured reference as the absolute range it stands for (#This Row as a relative row)."""
+
+    def __init__(self, tables: Iterable[ExcelTable]) -> None:
+        self._tables = {table.name.upper(): table for table in tables}
+
+    def translate(self, formula_text: str, position: CellAddress) -> str:
+        formula_row = coordinate_to_tuple(position.coordinate.replace("$", ""))[0]
+        return replace_table_references(formula_text, lambda found: self._range_for(found, formula_row))
+
+    def without_table_references(self, formula_text: str) -> str:
+        """The formula with every structured reference replaced by 0, to check the rest of it."""
+        try:
+            return replace_table_references(formula_text, lambda _found: "0")
+        except TableReferenceNotTranslatable:
+            return formula_text
+
+    def _range_for(self, found: TableReferenceFound, formula_row: int) -> str:
+        try:
+            return self._checked_range_for(found, formula_row)
+        except TableReferenceNotTranslatable as error:
+            raise TableReferenceNotTranslatable(f"{found.text()}: {error}") from error
+
+    def _checked_range_for(self, found: TableReferenceFound, formula_row: int) -> str:
+        if found.character_before in ("!", "]"):
+            raise TableReferenceNotTranslatable("a table in another workbook is not read")
+        if ":" in (found.character_before, found.character_after):
+            raise TableReferenceNotTranslatable("a structured reference next to a range operator is not verified")
+        table = self._table_named(found.name)
+        specifier = parse_table_specifier(found.content)
+        rows = table.rows_of(specifier.items, formula_row)
+        first_column, last_column = table.columns_between(specifier.first_column, specifier.last_column)
+        return f"'{table.sheet_name}'!{cell_range_text(first_column, last_column, rows)}"
+
+    def _table_named(self, name: str) -> ExcelTable:
+        table = self._tables.get(name.upper())
+        if table is None:
+            raise TableReferenceNotTranslatable(f"the workbook has no table named {name}")
+        if "'" in table.sheet_name:
+            raise TableReferenceNotTranslatable("the table's sheet name holds an apostrophe")
+        return table
+
+
+def cell_range_text(first_column: int, last_column: int, rows: RowSpan) -> str:
+    row_marker = "" if rows.follows_formula_row else "$"
+    top_left = f"${get_column_letter(first_column)}{row_marker}{rows.top}"
+    bottom_right = f"${get_column_letter(last_column)}{row_marker}{rows.bottom}"
+    return top_left if top_left == bottom_right else f"{top_left}:{bottom_right}"
+
+
 UNSIGNED_EXPONENT = re.compile(r"(?<![\w.$])((?:\d+\.?\d*|\.\d+)[eE])(\d)")
 
 
@@ -458,6 +767,7 @@ def has_unsigned_exponent(formula_text: str) -> bool:
 
 OFFICE_DOCUMENT_RELATIONSHIP = "/officeDocument"
 WORKSHEET_RELATIONSHIP = "/worksheet"
+TABLE_RELATIONSHIP = "/table"
 EXTERNAL_LINK_RELATIONSHIP = "/externalLink"
 RELATIONSHIP_ID_ATTRIBUTE = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
 STRICT_RELATIONSHIP_ID_ATTRIBUTE = "{http://purl.oclc.org/ooxml/officeDocument/relationships}id"
@@ -478,18 +788,21 @@ class WorkbookPackage:
     external_links: tuple[ExternalLinkPart, ...]
     defined_names: tuple[DefinedName, ...]
     uses_1904_date_system: bool
+    excel_tables: tuple[ExcelTable, ...] = ()
 
     @classmethod
     def from_archive(cls, archive: zipfile.ZipFile) -> WorkbookPackage:
         workbook_part_path = _target_of_relationship(archive, "_rels/.rels", OFFICE_DOCUMENT_RELATIONSHIP)
         workbook_root = ElementTree.fromstring(archive.read(workbook_part_path))
         relationship_targets = _relationship_targets(archive, workbook_part_path)
+        sheet_part_paths = _sheet_part_paths(workbook_root, relationship_targets)
         return cls(
             workbook_part_path=workbook_part_path,
-            sheet_part_paths=_sheet_part_paths(workbook_root, relationship_targets),
+            sheet_part_paths=sheet_part_paths,
             external_links=_external_links(archive, workbook_root, relationship_targets),
             defined_names=_defined_names(workbook_root),
             uses_1904_date_system=_uses_1904_date_system(workbook_root),
+            excel_tables=_excel_tables(archive, sheet_part_paths),
         )
 
     @classmethod
@@ -577,6 +890,33 @@ def _defined_names(workbook_root: ElementTree.Element) -> tuple[DefinedName, ...
     )
 
 
+def _excel_tables(archive: zipfile.ZipFile, sheet_part_paths: Mapping[str, str]) -> tuple[ExcelTable, ...]:
+    return tuple(
+        _excel_table(ElementTree.fromstring(archive.read(table_part_path)), sheet_name)
+        for sheet_name, sheet_part_path in sheet_part_paths.items()
+        for relationship_type, table_part_path in _relationship_targets(archive, sheet_part_path).values()
+        if relationship_type.endswith(TABLE_RELATIONSHIP)
+    )
+
+
+def _excel_table(table_root: ElementTree.Element, sheet_name: str) -> ExcelTable:
+    """A table part's place; the file format's defaults are one header row and no totals row."""
+    first_column, first_row, last_column, last_row = range_boundaries(table_root.get("ref", ""))
+    if first_column is None or first_row is None or last_column is None or last_row is None:
+        raise WorkbookNotCalculable(f"table {table_root.get('displayName')} has no cell range")
+    return ExcelTable(
+        name=table_root.get("displayName") or table_root.get("name", ""),
+        sheet_name=sheet_name,
+        first_row=first_row,
+        last_row=last_row,
+        first_column=first_column,
+        last_column=last_column,
+        header_row_count=int(table_root.get("headerRowCount", "1")),
+        totals_row_count=int(table_root.get("totalsRowCount", "0")),
+        column_names=tuple(column.get("name", "") for column in descendants_named(table_root, "tableColumn")),
+    )
+
+
 def _uses_1904_date_system(workbook_root: ElementTree.Element) -> bool:
     properties = next(descendants_named(workbook_root, "workbookPr"), None)
     return properties is not None and properties.get("date1904", "0").lower() in ("1", "true")
@@ -585,6 +925,20 @@ def _uses_1904_date_system(workbook_root: ElementTree.Element) -> bool:
 # ---------------------------------------------------------------------------
 # Reader (openpyxl, read-only)
 # ---------------------------------------------------------------------------
+
+
+def formula_text_for_engine(cell: FormulaCell, table_references: StructuredReferenceTranslator) -> str:
+    """The formula with its structured references written as plain ranges; raises when one is not verified."""
+    if cell.kind is FormulaKind.ARRAY and THIS_ROW in cell.formula_text and _spans_rows(cell.array_range):
+        raise TableReferenceNotTranslatable("#This Row in an array formula over several rows is not verified")
+    return table_references.translate(cell.formula_text, cell.address)
+
+
+def _spans_rows(cell_range: str | None) -> bool:
+    if cell_range is None:
+        return False
+    _, first_row, _, last_row = range_boundaries(cell_range.replace("$", ""))
+    return first_row != last_row
 
 
 class OpenpyxlWorkbookReader:
@@ -606,6 +960,7 @@ class OpenpyxlWorkbookReader:
             defined_names=package.defined_names,
             uses_1904_date_system=package.uses_1904_date_system,
             contains_supplementary_characters=contains_supplementary_characters(workbook),
+            excel_tables=package.excel_tables,
         )
 
     def _formula_cells_of(self, sheet_name: str, rows: Iterable[tuple[object, ...]]) -> Iterable[FormulaCell]:
@@ -807,9 +1162,37 @@ class EnginePreparation:
 
     set_aside: frozenset[CellAddress] = frozenset()  # formulas the engine cannot parse
     repair_exponents: bool = False
+    excel_tables: tuple[ExcelTable, ...] = ()  # structured references become plain ranges
 
     def changes_anything(self) -> bool:
-        return bool(self.set_aside) or self.repair_exponents
+        return bool(self.set_aside) or self.repair_exponents or bool(self.excel_tables)
+
+    def formula_rewriter(self, sheet_name: str) -> Callable[[str, str], str]:
+        """Rewrites one formula's text, given its cell's coordinate, as the engine should read it."""
+        table_references = StructuredReferenceTranslator(self.excel_tables)
+
+        def rewrite(coordinate: str, formula_text: str) -> str:
+            text = translated_or_unchanged(table_references, formula_text, CellAddress(sheet_name, coordinate))
+            return with_signed_exponents(text) if self.repair_exponents else text
+
+        return rewrite
+
+
+def engine_formula_texts(contents: WorkbookContents) -> dict[CellAddress, str]:
+    """Each formula as the engine reads it: structured references as ranges, exponents signed."""
+    table_references = StructuredReferenceTranslator(contents.excel_tables)
+    return {
+        cell.address: with_signed_exponents(translated_or_unchanged(table_references, cell.formula_text, cell.address))
+        for cell in contents.formula_cells
+    }
+
+
+def translated_or_unchanged(table_references: StructuredReferenceTranslator, formula_text: str, position: CellAddress) -> str:
+    """A refused formula keeps its text; the checker has already left it untouched."""
+    try:
+        return table_references.translate(formula_text, position)
+    except TableReferenceNotTranslatable:
+        return formula_text
 
 
 def stage_chain(chain: WorkbookChain, folder: Path, preparations: Mapping[str, EnginePreparation]) -> Path:
@@ -840,14 +1223,15 @@ def prepare_for_engine(workbook: bytes, preparation: EnginePreparation) -> bytes
     with zipfile.ZipFile(BytesIO(workbook)) as archive:
         for sheet_name, part_path in package.sheet_part_paths.items():
             set_aside = frozenset(address.coordinate for address in preparation.set_aside if address.sheet_name == sheet_name)
-            if set_aside or preparation.repair_exponents:
-                text = archive.read(part_path).decode("utf-8")
-                replacements[part_path] = _prepared_sheet(text, set_aside, preparation.repair_exponents).encode("utf-8")
+            if not (set_aside or preparation.repair_exponents or preparation.excel_tables):
+                continue
+            text = archive.read(part_path).decode("utf-8")
+            replacements[part_path] = _prepared_sheet(text, set_aside, preparation.formula_rewriter(sheet_name)).encode("utf-8")
         return copy_archive(archive, replacements)
 
 
-def _prepared_sheet(sheet_text: str, set_aside: frozenset[str], repair_exponents: bool) -> str:
-    """Replace set-aside formulas (and shared formulas that copy them) with #N/A; sign bare exponents."""
+def _prepared_sheet(sheet_text: str, set_aside: frozenset[str], rewrite: Callable[[str, str], str]) -> str:
+    """Replace set-aside formulas (and shared formulas that copy them) with #N/A; rewrite the others' text."""
     set_aside_shared_indexes = _shared_indexes_of(sheet_text, set_aside)
 
     def prepare_cell(cell: re.Match[str]) -> str:
@@ -860,11 +1244,12 @@ def _prepared_sheet(sheet_text: str, set_aside: frozenset[str], repair_exponents
         shared = SHARED_INDEX_ATTRIBUTE.search(formula["attributes"])
         if coordinate in set_aside or (shared is not None and shared.group(1) in set_aside_shared_indexes):
             return rewrite_cell_element("c", cell["prefix"], cell["attributes"], "", StoredValue.of(SET_ASIDE_ERROR))
-        if repair_exponents and formula["text"]:
-            repaired = escape(with_signed_exponents(unescape_xml_text(formula["text"])))
-            new_formula = f'<{formula["prefix"]}f{formula["attributes"]}>{repaired}</{formula["prefix"]}f>'
-            return cell.group(0).replace(formula.group(0), new_formula, 1)
-        return cell.group(0)
+        original = unescape_xml_text(formula["text"] or "")
+        rewritten = rewrite(coordinate, original)
+        if rewritten == original:
+            return cell.group(0)
+        new_formula = f'<{formula["prefix"]}f{formula["attributes"]}>{escape(rewritten)}</{formula["prefix"]}f>'
+        return cell.group(0).replace(formula.group(0), new_formula, 1)
 
     return SHEET_CELL_ELEMENT.sub(prepare_cell, sheet_text)
 
@@ -1860,6 +2245,7 @@ class CheckContext:
     available_link_numbers: frozenset[int]
     apostrophe_sheet_markers: tuple[str, ...]  # upper-case sheet names as formulas write them ('' for ')
     contains_supplementary_characters: bool
+    table_references: StructuredReferenceTranslator
 
     @classmethod
     def of(cls, contents: WorkbookContents, available_link_numbers: frozenset[int]) -> CheckContext:
@@ -1867,6 +2253,7 @@ class CheckContext:
             available_link_numbers=available_link_numbers,
             apostrophe_sheet_markers=tuple(name.replace("'", "''").upper() for name in contents.sheet_names if "'" in name),
             contains_supplementary_characters=contents.contains_supplementary_characters,
+            table_references=StructuredReferenceTranslator(contents.excel_tables),
         )
 
     def refers_to_apostrophe_sheet(self, formula_text: str) -> bool:
@@ -1904,12 +2291,21 @@ class FormulaCoverageChecker:
             accumulator.add(cell.address, UnsupportedReason.DATE_SYSTEM_1904)
         if "'" in cell.address.sheet_name:
             accumulator.add(cell.address, UnsupportedReason.SHEET_NAME_WITH_APOSTROPHE)
-        findings = analyze_formula_text(cell.formula_text)
-        for reason, names in self._problems_of_formula(cell.formula_text, findings, name_problems, context):
+        formula_text = self._text_to_check(cell, context, accumulator)
+        findings = analyze_formula_text(formula_text)
+        for reason, names in self._problems_of_formula(formula_text, findings, name_problems, context):
             accumulator.add(cell.address, reason, names)
         undefined = findings.names_used - defined_name_keys(contents.defined_names)
         if undefined:
             accumulator.add(cell.address, UnsupportedReason.UNDEFINED_NAME, undefined)
+
+    def _text_to_check(self, cell: FormulaCell, context: CheckContext, accumulator: CoverageAccumulator) -> str:
+        """The formula as the engine will see it; a refused table reference is reported and left out of the rest."""
+        try:
+            return formula_text_for_engine(cell, context.table_references)
+        except TableReferenceNotTranslatable as error:
+            accumulator.add(cell.address, UnsupportedReason.EXCEL_TABLE_REFERENCE, {str(error)})
+            return context.table_references.without_table_references(cell.formula_text)
 
     def _problems_of_formula(
         self, formula_text: str, findings: FormulaFindings, name_problems: Mapping[str, NameProblems], context: CheckContext
@@ -2325,7 +2721,18 @@ class CheckedMember:
     contents: WorkbookContents
     unsupported: CoverageAccumulator
 
-    def needs_exponent_repair(self) -> bool:
+    def engine_preparation(self) -> EnginePreparation:
+        return EnginePreparation(
+            set_aside=self._refused_table_references(),
+            repair_exponents=self._needs_exponent_repair(),
+            excel_tables=self.contents.excel_tables,
+        )
+
+    def _refused_table_references(self) -> frozenset[CellAddress]:
+        """Formulas whose structured references were refused; the engine could not read their text."""
+        return frozenset(address for address, reasons in self.unsupported.reasons.items() if UnsupportedReason.EXCEL_TABLE_REFERENCE in reasons)
+
+    def _needs_exponent_repair(self) -> bool:
         return any(has_unsigned_exponent(cell.formula_text) for cell in self.contents.formula_cells)
 
     def unsupported_cells(self) -> set[WorkbookCell]:
@@ -2418,7 +2825,7 @@ class WorkbookRecalculator:
         except WorkbookTooLarge as error:
             self._give_up(checked[0], error)
             return None
-        preparations = {item.member.staged_name: EnginePreparation(repair_exponents=item.needs_exponent_repair()) for item in checked}
+        preparations = {item.member.staged_name: item.engine_preparation() for item in checked}
         try:
             return self._calculator.calculate(self._calculation_request(stage_chain(chain, folder, preparations), checked))
         except FormulaNotParsable:
@@ -2461,12 +2868,12 @@ class WorkbookRecalculator:
         }
 
     def _set_aside_unparsable(self, item: CheckedMember, preparation: EnginePreparation) -> EnginePreparation:
-        texts = {cell.address: with_signed_exponents(cell.formula_text) for cell in item.contents.formula_cells}
+        texts = engine_formula_texts(item.contents)
         unparsable = self._calculator.find_unparsable(texts.values())
         set_aside = frozenset(address for address, text in texts.items() if text in unparsable)
         for address in set_aside:
             item.unsupported.add(address, UnsupportedReason.ENGINE_CANNOT_PARSE_FORMULA)
-        return EnginePreparation(set_aside=set_aside, repair_exponents=preparation.repair_exponents)
+        return dataclasses.replace(preparation, set_aside=preparation.set_aside | set_aside)
 
     def _give_up(self, root: CheckedMember, error: WorkbookNotCalculable) -> None:
         reason = UnsupportedReason.NOT_ENOUGH_MEMORY if isinstance(error, NotEnoughMemory) else UnsupportedReason.ENGINE_COULD_NOT_LOAD_WORKBOOK

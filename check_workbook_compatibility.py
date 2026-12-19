@@ -102,7 +102,7 @@ def formula_findings(workbook: bytes, available_link_numbers: frozenset[int]) ->
 
 
 def _add_unparsable(contents: calculator.WorkbookContents, unsupported: calculator.CoverageAccumulator) -> None:
-    texts = {cell.address: calculator.with_signed_exponents(cell.formula_text) for cell in contents.formula_cells if cell.address not in unsupported.reasons}
+    texts = {address: text for address, text in calculator.engine_formula_texts(contents).items() if address not in unsupported.reasons}
     unparsable = calculator.FormulasEngineCalculator().find_unparsable(texts.values())
     for address, text in texts.items():
         if text in unparsable:

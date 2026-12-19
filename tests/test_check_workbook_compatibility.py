@@ -80,10 +80,35 @@ def test_formulas_with_the_same_problem_are_one_finding_with_their_count(tmp_pat
     assert not report.ready
 
 
-def test_an_excel_table_reference_is_reported(tmp_path: Path) -> None:
-    report = check(formula_workbook(tmp_path, {"B1": "=SUM(Sales[Amount])"}))
+def table_workbook(folder: Path, formula: str) -> Path:
+    from openpyxl.worksheet.table import Table
 
-    assert any("Excel table reference" in message for message in messages(report, subject.Severity.BLOCKS, "formulas"))
+    workbook = Workbook()
+    sheet = workbook.active
+    assert sheet is not None
+    sheet.title = "Data"
+    for row in (["Region", "Amount"], ["North", 5], ["South", 7]):
+        sheet.append(row)
+    sheet.add_table(Table(displayName="Sales", ref="A1:B3"))
+    workbook.create_sheet("Front")["B1"] = formula
+    path = folder / "input.xlsx"
+    workbook.save(path)
+    return path
+
+
+def test_an_excel_table_reference_the_calculator_translates_is_ready(tmp_path: Path) -> None:
+    report = check(table_workbook(tmp_path, '=SUMIFS(Sales[Amount],Sales[Region],"North")'))
+
+    assert messages(report, subject.Severity.BLOCKS) == []
+    assert report.ready
+
+
+def test_an_excel_table_reference_that_is_not_verified_blocks_with_its_reason(tmp_path: Path) -> None:
+    report = check(table_workbook(tmp_path, "=SUM(Sales[Price])"))
+
+    (message,) = messages(report, subject.Severity.BLOCKS, "formulas")
+    assert "Excel table reference" in message
+    assert "Sales[Price]: table Sales has no column named Price" in message
 
 
 def test_a_linked_workbook_that_cannot_be_found_is_reported(tmp_path: Path) -> None:
