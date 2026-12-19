@@ -54,7 +54,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from io import BytesIO
 from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import unquote
 from xml.etree import ElementTree
 from xml.sax.saxutils import escape
@@ -64,7 +64,7 @@ from openpyxl import load_workbook
 if TYPE_CHECKING:
     import numpy
     import numpy.typing
-from openpyxl.utils.cell import get_column_letter, range_boundaries
+from openpyxl.utils.cell import coordinate_to_tuple, get_column_letter, range_boundaries
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 
 # ---------------------------------------------------------------------------
@@ -892,10 +892,58 @@ class CalculationOutcome:
     dependency_graph: DependencyGraph
 
 
+@dataclass(frozen=True)
+class CalculationRequest:
+    """Start from the root's formulas; report values only for the cells the pipeline reads."""
+
+    root_path: Path
+    sheet_names_by_workbook: Mapping[str, tuple[str, ...]]
+    starting_cells: tuple[WorkbookCell, ...]
+    wanted_cells: frozenset[WorkbookCell]
+
+
 class Calculator(Protocol):
-    def calculate(self, root_path: Path, sheet_names_by_workbook: Mapping[str, tuple[str, ...]]) -> CalculationOutcome: ...
+    def calculate(self, request: CalculationRequest) -> CalculationOutcome: ...
 
     def find_unparsable(self, formula_texts: Iterable[str]) -> frozenset[str]: ...
+
+
+@dataclass(frozen=True)
+class PlacedCell:
+    """A cell of an engine range and its row and column offset inside that range."""
+
+    cell: WorkbookCell
+    row_offset: int
+    column_offset: int
+
+
+@dataclass(frozen=True)
+class WantedCellIndex:
+    """The wanted cells by upper-case workbook and sheet, so a large range is never expanded cell by cell."""
+
+    positions: Mapping[tuple[str, str], Mapping[str, tuple[int, int]]]  # coordinate -> (row, column)
+
+    @classmethod
+    def of(cls, cells: Iterable[WorkbookCell]) -> WantedCellIndex:
+        positions: dict[tuple[str, str], dict[str, tuple[int, int]]] = {}
+        for cell in cells:
+            coordinate = cell.address.coordinate.replace("$", "").upper()
+            row, column = coordinate_to_tuple(coordinate)
+            positions.setdefault((cell.workbook.upper(), cell.address.sheet_name.upper()), {})[coordinate] = (row, column)
+        return cls(positions)
+
+    def coordinates_within(self, workbook: str, sheet: str, cell_range: str) -> Iterator[tuple[str, int, int]]:
+        """Wanted coordinates inside the range, with their row and column offsets."""
+        wanted = self.positions.get((workbook, sheet), {})
+        first_column, first_row, last_column, last_row = range_boundaries(cell_range.replace("$", ""))
+        if first_column is None or first_row is None or last_column is None or last_row is None:
+            return
+        area = (last_row - first_row + 1) * (last_column - first_column + 1)
+        candidates = coordinates_in_range(cell_range) if area <= len(wanted) else tuple(wanted)
+        for coordinate in candidates:
+            position = wanted.get(coordinate)
+            if position is not None and first_row <= position[0] <= last_row and first_column <= position[1] <= last_column:
+                yield coordinate, position[0] - first_row, position[1] - first_column
 
 
 @dataclass(frozen=True)
@@ -903,25 +951,31 @@ class EngineKeyTranslator:
     """Engine keys look like '[workbook-1.xlsx]SHEET'!A1 with the sheet name upper-cased."""
 
     sheet_names_by_workbook: Mapping[str, Mapping[str, str]]  # upper-case workbook -> upper-case sheet -> sheet
+    wanted: WantedCellIndex
 
     @classmethod
-    def for_workbooks(cls, sheet_names_by_workbook: Mapping[str, tuple[str, ...]]) -> EngineKeyTranslator:
-        return cls({
-            workbook.upper(): {name.upper(): name for name in sheet_names}
-            for workbook, sheet_names in sheet_names_by_workbook.items()
-        })
+    def for_workbooks(cls, sheet_names_by_workbook: Mapping[str, tuple[str, ...]], wanted_cells: Iterable[WorkbookCell]) -> EngineKeyTranslator:
+        return cls(
+            {workbook.upper(): {name.upper(): name for name in sheet_names} for workbook, sheet_names in sheet_names_by_workbook.items()},
+            WantedCellIndex.of(wanted_cells),
+        )
 
     def cells_of(self, engine_key: object) -> tuple[WorkbookCell, ...]:
+        return tuple(placed.cell for placed in self.placed_cells_of(engine_key))
+
+    def placed_cells_of(self, engine_key: object) -> tuple[PlacedCell, ...]:
+        """The wanted cells an engine key covers; other cells of the range are not reported."""
         match = ENGINE_KEY.match(str(engine_key))
         if match is None:
             return ()
         workbook = match["book"].upper()
-        sheet_name = self.sheet_names_by_workbook.get(workbook, {}).get(match["sheet"].replace("''", "'"))
+        sheet = match["sheet"].replace("''", "'")
+        sheet_name = self.sheet_names_by_workbook.get(workbook, {}).get(sheet)
         if sheet_name is None:
             return ()
         return tuple(
-            WorkbookCell(workbook.lower(), CellAddress(sheet_name, coordinate))
-            for coordinate in coordinates_in_range(match["reference"])
+            PlacedCell(WorkbookCell(workbook.lower(), CellAddress(sheet_name, coordinate)), row_offset, column_offset)
+            for coordinate, row_offset, column_offset in self.wanted.coordinates_within(workbook, sheet, match["reference"])
         )
 
 
@@ -947,19 +1001,28 @@ class EngineDependencyGraph:
 
 
 class FormulasEngineCalculator:
-    def calculate(self, root_path: Path, sheet_names_by_workbook: Mapping[str, tuple[str, ...]]) -> CalculationOutcome:
+    """Loads only what the root's formulas reach, then calculates.
+
+    The engine's documented from_ranges entry point (formulas package README)
+    compiles the named cells and, following their references, every cell they
+    depend on, in this or a linked workbook. Cells nothing refers to are never
+    loaded. A range holding only constants becomes one node (see
+    constant_range_model) instead of one node per cell.
+    """
+
+    def calculate(self, request: CalculationRequest) -> CalculationOutcome:
         import formulas  # type: ignore[import-untyped]
 
         _silence_engine_logging()
         try:
             with _engine_progress_bars_disabled(), _engine_corrections():
-                model = formulas.ExcelModel().loads(str(root_path)).finish()
+                model = constant_range_model().from_ranges(*engine_names_of(request)).finish(complete=False)
                 solution = model.calculate()
         except formulas.errors.FormulaError as error:
             raise FormulaNotParsable(f"{type(error).__name__}: {error}") from error
         except Exception as error:  # the engine raises many unrelated types
             raise WorkbookNotCalculable(f"{type(error).__name__}: {error}") from error
-        translator = EngineKeyTranslator.for_workbooks(sheet_names_by_workbook)
+        translator = EngineKeyTranslator.for_workbooks(request.sheet_names_by_workbook, request.wanted_cells)
         return CalculationOutcome(
             values=self._values_from(solution, translator),
             dependency_graph=self._dependency_graph_from(model.dsp.dmap.succ, translator),
@@ -979,10 +1042,16 @@ class FormulasEngineCalculator:
     def _values_from(self, solution: Mapping[object, object], translator: EngineKeyTranslator) -> dict[WorkbookCell, EngineValue]:
         values: dict[WorkbookCell, EngineValue] = {}
         for engine_key, engine_value in solution.items():
-            for cell, raw_value in zip(translator.cells_of(engine_key), _flatten(engine_value)):
-                converted = convert_engine_value(raw_value)
-                if converted is not None:
-                    values.setdefault(cell, converted)
+            placed_cells = translator.placed_cells_of(engine_key)
+            if not placed_cells:
+                continue
+            grid = _as_grid(engine_value)
+            rows, columns = grid.shape
+            for placed in placed_cells:
+                if placed.row_offset < rows and placed.column_offset < columns:
+                    converted = convert_engine_value(grid[placed.row_offset, placed.column_offset])
+                    if converted is not None:
+                        values.setdefault(placed.cell, converted)
         return values
 
     def _dependency_graph_from(
@@ -990,6 +1059,127 @@ class FormulasEngineCalculator:
     ) -> EngineDependencyGraph:
         node_by_cell = {cells[0]: node for node in successors if len(cells := translator.cells_of(node)) == 1}
         return EngineDependencyGraph(successors, node_by_cell, translator)
+
+
+def engine_names_of(request: CalculationRequest) -> tuple[str, ...]:
+    """Engine names of the starting cells, for example '[/folder/workbook-1.xlsx]Sheet''s'!A1."""
+    folder = request.root_path.parent
+    return tuple(
+        "'[%s]%s'!%s" % (folder / cell.workbook, cell.address.sheet_name.replace("'", "''"), cell.address.coordinate)
+        for cell in request.starting_cells
+    )
+
+
+ENGINE_CONSTANT_DATA_TYPES = frozenset({"n", "s", "b"})  # openpyxl data types: number, text, logical
+
+
+def constant_range_model() -> Any:  # the engine is untyped
+    """An engine model that loads a range holding only constants as one node.
+
+    The engine adds one node per cell of every range a formula reads, so a lookup
+    over 120,000 rows costs 120,000 nodes and their bookkeeping. When the engine
+    asks how to load a range (its add_anchor hook) and every cell of the range is
+    a constant outside any array formula, this model adds one node that returns
+    the whole block. Values are read the way the engine reads them (numbers
+    rounded to 15 decimal places, an empty cell is the engine's EMPTY token), and
+    the engine's own output filter still shapes the result.
+    tools/stress/differential_engine_test.py compares the two loaders.
+    """
+    import functools
+
+    import formulas
+    from formulas.cell import format_output  # type: ignore[import-untyped]
+    from formulas.ranges import _shape  # type: ignore[import-untyped]
+
+    class ConstantRangeModel(formulas.ExcelModel):  # type: ignore[misc]
+        def add_anchor(self, rng: dict[str, object], data_nodes: object = None, context: object = None, set_ref: bool = True) -> bool:
+            if super().add_anchor(rng, data_nodes, context, set_ref):
+                return True
+            if set_ref or context is None:
+                return False
+            return self._add_constant_range(rng, context)
+
+        def _add_constant_range(self, rng: dict[str, object], context: object) -> bool:
+            bounds = RangeBounds.of(rng)
+            if bounds.is_one_cell():
+                return False
+            worksheet, sheet_context = self.add_sheet(rng["sheet"], context)
+            if bounds.overlaps_any(self.formula_references(sheet_context).values()):
+                return False
+            block = constant_block(worksheet, bounds, _shape(**rng))
+            if block is None:
+                return False
+            name = rng["name"]
+            self.dsp.add_data(name, filters=(functools.partial(format_output, rng),))
+            self.dsp.add_function(function_id=f"=CONSTANT({name})", function=ConstantBlock(block), inputs=None, outputs=[name])
+            return True
+
+    return ConstantRangeModel()
+
+
+@dataclass(frozen=True)
+class RangeBounds:
+    first_row: int
+    last_row: int
+    first_column: int
+    last_column: int
+
+    @classmethod
+    def of(cls, engine_range: Mapping[str, object]) -> RangeBounds:
+        return cls(
+            int(str(engine_range["r1"])), int(str(engine_range["r2"])), int(str(engine_range["n1"])), int(str(engine_range["n2"]))
+        )
+
+    def is_one_cell(self) -> bool:
+        return self.first_row == self.last_row and self.first_column == self.last_column
+
+    def overlaps_any(self, cell_ranges: Iterable[str]) -> bool:
+        return any(self._overlaps(cell_range) for cell_range in cell_ranges)
+
+    def _overlaps(self, cell_range: str) -> bool:
+        first_column, first_row, last_column, last_row = range_boundaries(cell_range.replace("$", ""))
+        if first_column is None or first_row is None or last_column is None or last_row is None:
+            return True  # an unbounded array formula range: assume the worst
+        return not (
+            last_row < self.first_row or first_row > self.last_row or last_column < self.first_column or first_column > self.last_column
+        )
+
+
+def constant_block(worksheet: object, bounds: RangeBounds, shape: tuple[int, int]) -> numpy.typing.NDArray[numpy.object_] | None:
+    """The range's values, or None when a cell holds anything but a constant."""
+    import numpy
+    from schedula import EMPTY  # type: ignore[import-untyped]
+
+    block = numpy.empty(shape, dtype=object)
+    block.fill(EMPTY)  # numpy.full would turn the EMPTY token into plain text
+    last_row = min(bounds.last_row, int(getattr(worksheet, "max_row")))
+    last_column = min(bounds.last_column, int(getattr(worksheet, "max_column")))
+    rows = getattr(worksheet, "iter_rows")(bounds.first_row, last_row, bounds.first_column, last_column)
+    for row in rows if bounds.first_row <= last_row and bounds.first_column <= last_column else ():
+        for cell in row:
+            value = getattr(cell, "value", None)
+            if value is None:
+                continue
+            if getattr(cell, "data_type", None) not in ENGINE_CONSTANT_DATA_TYPES or not isinstance(value, (bool, int, float, str)):
+                return None
+            if isinstance(value, float) and not isinstance(value, bool):
+                value = round(value, 15)
+            block[cell.row - bounds.first_row, cell.column - bounds.first_column] = value
+    return block
+
+
+class ConstantBlock:
+    """An engine function with no inputs that returns one block of constants.
+
+    A function is used instead of a default value because the engine copies
+    default values on every calculation.
+    """
+
+    def __init__(self, block: numpy.typing.NDArray[numpy.object_]) -> None:
+        self._block = block
+
+    def __call__(self) -> numpy.typing.NDArray[numpy.object_]:
+        return self._block
 
 
 def _silence_engine_logging() -> None:
@@ -1057,12 +1247,24 @@ def _engine_corrections() -> Iterator[None]:
     originals = [(table, key, table[key]) for table, key, _ in replacements]
     for table, key, replacement in replacements:
         table[key] = replacement
+    _forget_engine_function_table()
     try:
         with numpy.errstate(over="ignore"):  # overflow becomes #NUM! on purpose
             yield
     finally:
         for table, key, original in originals:
             table[key] = original
+        _forget_engine_function_table()
+
+
+def _forget_engine_function_table() -> None:
+    """The engine builds its table of functions once and keeps it (formulas.functions.get_functions
+    is wrapped in functools.lru_cache). Without forgetting it, a replacement made after the
+    first calculation in a process would never be seen, and the first calculation's
+    replacements, with everything they hold, would stay in use after this context ends."""
+    from formulas.functions import get_functions
+
+    get_functions.cache_clear()
 
 
 class PreparedLookupRanges:
@@ -1197,7 +1399,7 @@ def single_cell_index_registration(engine_lookup: object) -> object:
     """INDEX registered as the engine registers it, with a fast path for one plain position."""
     import numpy
     from formulas.functions import COMPILING, Array, get_error, parse_ranges, wrap_func, wrap_impure_func
-    from formulas.ranges import Ranges  # type: ignore[import-untyped]
+    from formulas.ranges import Ranges
     from formulas.tokens.operand import _index2col  # type: ignore[import-untyped]
 
     engine_index = getattr(engine_lookup, "xindex")
@@ -1271,19 +1473,19 @@ def _reference_to_cell(ranges_type: type, column_name: object, array: object, ro
     return ranges_type(values=dict(values)).set_value(cell, value)
 
 
-def _flatten(engine_value: object) -> list[object]:
+def _as_grid(engine_value: object) -> numpy.typing.NDArray[numpy.object_]:
+    """The engine's result as a two-dimensional array; a single value is one row and one column."""
     import numpy
 
     array = numpy.asarray(getattr(engine_value, "value", engine_value), dtype=object)
-    flattened: list[object] = array.ravel().tolist()
-    return flattened
+    return numpy.atleast_2d(array) if array.ndim <= 2 else array.reshape(1, -1)
 
 
 def convert_engine_value(raw_value: object) -> EngineValue | None:
     """Translate one engine value; None means no usable result."""
     import numpy
     from formulas.tokens.operand import XlError
-    from schedula import EMPTY  # type: ignore[import-untyped]
+    from schedula import EMPTY
 
     if isinstance(raw_value, XlError):
         return _error_value_from_text(str(raw_value))
@@ -1573,6 +1775,24 @@ def unescape_xml_text(text: str) -> str:
     return text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&apos;", "'").replace("&amp;", "&")
 
 
+def cached_addresses_of_link_part(link_part_text: str) -> tuple[CellAddress, ...]:
+    """The cells whose values a link part keeps a copy of."""
+    sheet_names = [unescape_xml_text(match.group(2)) for match in SHEET_NAME_ELEMENT.finditer(link_part_text)]
+    return tuple(
+        CellAddress(sheet_names[int(sheet_data["sheet_index"])], reference.group(1).replace("$", "").upper())
+        for sheet_data in LINKED_SHEET_DATA.finditer(link_part_text)
+        if int(sheet_data["sheet_index"]) < len(sheet_names)
+        for cell in LINKED_CACHE_CELL_ELEMENT.finditer(sheet_data["body"])
+        if (reference := REFERENCE_ATTRIBUTE.search(cell["attributes"])) is not None
+    )
+
+
+def linked_part_texts_by_number(workbook: bytes) -> dict[int, str]:
+    with zipfile.ZipFile(BytesIO(workbook)) as archive:
+        package = WorkbookPackage.from_archive(archive)
+        return {link.number: archive.read(link.part_path).decode("utf-8") for link in package.external_links}
+
+
 class LinkedValueCacheEditor:
     """Refreshes the copy of linked values a workbook keeps (Excel recalculates from it when the source is closed)."""
 
@@ -1842,20 +2062,47 @@ class WorkbookRecalculator:
 
     def _calculate_chain(self, chain: WorkbookChain, checked: list[CheckedMember], folder: Path) -> CalculationOutcome | None:
         """Calculate; if the engine cannot parse a formula, set those formulas aside and try once more."""
-        sheet_names = {item.member.staged_name: item.contents.sheet_names for item in checked}
         preparations = {item.member.staged_name: EnginePreparation(repair_exponents=item.needs_exponent_repair()) for item in checked}
         try:
-            return self._calculator.calculate(stage_chain(chain, folder, preparations), sheet_names)
+            return self._calculator.calculate(self._calculation_request(stage_chain(chain, folder, preparations), checked))
         except FormulaNotParsable:
             preparations = {item.member.staged_name: self._set_aside_unparsable(item, preparations[item.member.staged_name]) for item in checked}
         except WorkbookNotCalculable as error:
             self._give_up(checked[0], error)
             return None
         try:
-            return self._calculator.calculate(stage_chain(chain, folder, preparations), sheet_names)
+            return self._calculator.calculate(self._calculation_request(stage_chain(chain, folder, preparations), checked))
         except WorkbookNotCalculable as error:
             self._give_up(checked[0], error)
             return None
+
+    def _calculation_request(self, root_path: Path, checked: list[CheckedMember]) -> CalculationRequest:
+        """Start from the root's formulas; read back every member's formulas and the root's copies of linked values."""
+        root = checked[0]
+        formula_cells = {
+            WorkbookCell(item.member.staged_name, address)
+            for item in checked
+            for cell in item.contents.formula_cells
+            for address in cell.covered_addresses()
+        }
+        return CalculationRequest(
+            root_path=root_path,
+            sheet_names_by_workbook={item.member.staged_name: item.contents.sheet_names for item in checked},
+            starting_cells=tuple(WorkbookCell(root.member.staged_name, cell.address) for cell in root.contents.formula_cells),
+            wanted_cells=frozenset(formula_cells | self._cells_with_linked_copies(checked)),
+        )
+
+    def _cells_with_linked_copies(self, checked: list[CheckedMember]) -> set[WorkbookCell]:
+        """Cells of linked workbooks whose values the root keeps a copy of in its link parts."""
+        root = checked[0]
+        staged_by_path = {item.member.path: item.member.staged_name for item in checked}
+        link_texts = linked_part_texts_by_number(root.member.path.read_bytes())
+        return {
+            WorkbookCell(staged_by_path[link.resolved_path], address)
+            for link in root.member.links
+            if link.resolved_path in staged_by_path and link.number in link_texts
+            for address in cached_addresses_of_link_part(link_texts[link.number])
+        }
 
     def _set_aside_unparsable(self, item: CheckedMember, preparation: EnginePreparation) -> EnginePreparation:
         texts = {cell.address: with_signed_exponents(cell.formula_text) for cell in item.contents.formula_cells}

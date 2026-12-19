@@ -200,8 +200,8 @@ class RecordingCalculator:
     def __init__(self) -> None:
         self.graph: subject.DependencyGraph | None = None
 
-    def calculate(self, root_path: Path, sheet_names_by_workbook: Mapping[str, tuple[str, ...]]) -> subject.CalculationOutcome:
-        outcome = subject.FormulasEngineCalculator().calculate(root_path, sheet_names_by_workbook)
+    def calculate(self, request: subject.CalculationRequest) -> subject.CalculationOutcome:
+        outcome = subject.FormulasEngineCalculator().calculate(request)
         self.graph = outcome.dependency_graph
         return outcome
 

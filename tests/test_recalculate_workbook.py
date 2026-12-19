@@ -623,6 +623,16 @@ def test_overflow_gives_the_error_excel_documents(tmp_path: Path) -> None:
     assert values["A5"] == 2432902008176640000
 
 
+def test_corrections_still_apply_when_the_engine_was_used_earlier_in_the_process(tmp_path: Path) -> None:
+    from formulas.functions import get_functions  # type: ignore[import-untyped]
+
+    get_functions()  # a long-running service has used the engine before this request
+
+    output, _ = recalculate(build_workbook(tmp_path, single_sheet("Sheet", {"A1": "=FACT(25)"})))
+
+    assert cached_values(output, "Sheet")["A1"] == float(math.factorial(25))
+
+
 def test_functions_that_wrap_around_on_large_integers_are_left_untouched(tmp_path: Path) -> None:
     output, report = recalculate(build_workbook(tmp_path, single_sheet("Sheet", {"A1": "=FACTDOUBLE(40)", "A2": "=LCM(4,6)"})))
 
