@@ -24,9 +24,8 @@ from openpyxl.workbook.defined_name import DefinedName
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1].parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from differential_loading_test import STAGED_NAME, request_for, same_value
-
 import recalculate_workbook as subject
+from tools.stress.differential_loading_test import STAGED_NAME, request_for, same_value
 
 DATA_ROWS = 50
 DATA_VALUES: tuple[str | int | float | bool, ...] = (1, 2, 3, 2.5, -4, 0, "a", "b", "", True, 1e-9, 1234567.891)
@@ -106,7 +105,7 @@ def shared_counted(counts: list[int]) -> Iterator[None]:
         original(shapes, *arguments)  # type: ignore[arg-type]
         counts.append(1)
 
-    subject.FormulaShapes._run_on_template = counting  # type: ignore[method-assign]
+    subject.FormulaShapes._run_on_template = counting  # type: ignore[method-assign, assignment]
     try:
         yield
     finally:
