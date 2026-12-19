@@ -1,0 +1,1114 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "Workbook tools",
+    "description": "Refresh and calculate Excel workbooks without Excel, and read or convert their Power Query. Files go in and come out as base64.",
+    "version": "1.0.0"
+  },
+  "host": "your-function-app.azurewebsites.net",
+  "basePath": "/api",
+  "schemes": [
+    "https"
+  ],
+  "paths": {
+    "/tools/recalculate_workbook/jobs": {
+      "post": {
+        "operationId": "RecalculateWorkbook",
+        "summary": "Recalculate workbook",
+        "description": "Calculate every formula in an Excel workbook and save the results as cached values, without Excel. Returns workbook_base64 (formulas kept, values cached), file_name, content_type and a report.",
+        "consumes": [
+          "application/json"
+        ],
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "type": "object",
+              "properties": {
+                "workbook_base64": {
+                  "type": "string",
+                  "description": "The workbook (.xlsx or .xlsm) as base64.",
+                  "x-ms-summary": "Workbook base64"
+                },
+                "file_name": {
+                  "type": "string",
+                  "description": "The workbook's file name, such as Sales.xlsx; the result keeps it. Default workbook.xlsx.",
+                  "x-ms-summary": "File name"
+                },
+                "linked_workbooks": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "file_name",
+                      "workbook_base64"
+                    ],
+                    "properties": {
+                      "file_name": {
+                        "type": "string",
+                        "x-ms-summary": "File name"
+                      },
+                      "workbook_base64": {
+                        "type": "string",
+                        "x-ms-summary": "Workbook (base64)"
+                      }
+                    }
+                  },
+                  "description": "Workbooks its formulas link to, each {file_name, workbook_base64}; a link is matched by file name. Ones not sent are fetched when the service can.",
+                  "x-ms-summary": "Linked workbooks"
+                }
+              },
+              "required": [
+                "workbook_base64"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tool's result.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "workbook_base64": {
+                  "type": "string",
+                  "description": "The workbook, base64; use base64ToBinary() to save it as a file.",
+                  "x-ms-summary": "Workbook (base64)"
+                },
+                "file_name": {
+                  "type": "string",
+                  "x-ms-summary": "File name"
+                },
+                "content_type": {
+                  "type": "string",
+                  "x-ms-summary": "Content type"
+                },
+                "report": {
+                  "type": "object",
+                  "description": "What was calculated, refreshed or left as it was, and why."
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Started; poll the Location until the result comes back.",
+            "headers": {
+              "Location": {
+                "type": "string",
+                "description": "Where to poll."
+              },
+              "Retry-After": {
+                "type": "integer",
+                "description": "Seconds to wait."
+              }
+            }
+          },
+          "400": {
+            "description": "The arguments are wrong; the error says which.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "There is no such tool.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The file cannot be read as the tool needs.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A setting the tool needs is missing.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/refresh_power_bi_tables/jobs": {
+      "post": {
+        "operationId": "RefreshPowerBiTables",
+        "summary": "Refresh power bi tables",
+        "description": "Refresh the workbook's tables connected to Power BI semantic models, then calculate every formula. Returns workbook_base64 (formulas kept, values cached), file_name, content_type and a report.",
+        "consumes": [
+          "application/json"
+        ],
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "type": "object",
+              "properties": {
+                "workbook_base64": {
+                  "type": "string",
+                  "description": "The workbook (.xlsx or .xlsm) as base64.",
+                  "x-ms-summary": "Workbook base64"
+                },
+                "file_name": {
+                  "type": "string",
+                  "description": "The workbook's file name, such as Sales.xlsx; the result keeps it. Default workbook.xlsx.",
+                  "x-ms-summary": "File name"
+                },
+                "linked_workbooks": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "file_name",
+                      "workbook_base64"
+                    ],
+                    "properties": {
+                      "file_name": {
+                        "type": "string",
+                        "x-ms-summary": "File name"
+                      },
+                      "workbook_base64": {
+                        "type": "string",
+                        "x-ms-summary": "Workbook (base64)"
+                      }
+                    }
+                  },
+                  "description": "Workbooks its formulas link to, each {file_name, workbook_base64}; a link is matched by file name. Ones not sent are fetched when the service can.",
+                  "x-ms-summary": "Linked workbooks"
+                }
+              },
+              "required": [
+                "workbook_base64"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tool's result.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "workbook_base64": {
+                  "type": "string",
+                  "description": "The workbook, base64; use base64ToBinary() to save it as a file.",
+                  "x-ms-summary": "Workbook (base64)"
+                },
+                "file_name": {
+                  "type": "string",
+                  "x-ms-summary": "File name"
+                },
+                "content_type": {
+                  "type": "string",
+                  "x-ms-summary": "Content type"
+                },
+                "report": {
+                  "type": "object",
+                  "description": "What was calculated, refreshed or left as it was, and why."
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Started; poll the Location until the result comes back.",
+            "headers": {
+              "Location": {
+                "type": "string",
+                "description": "Where to poll."
+              },
+              "Retry-After": {
+                "type": "integer",
+                "description": "Seconds to wait."
+              }
+            }
+          },
+          "400": {
+            "description": "The arguments are wrong; the error says which.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "There is no such tool.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The file cannot be read as the tool needs.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A setting the tool needs is missing.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/refresh_power_query_tables/jobs": {
+      "post": {
+        "operationId": "RefreshPowerQueryTables",
+        "summary": "Refresh power query tables",
+        "description": "Refresh the workbook's Power Query tables (ODBC sources read from Trino, Power BI sources from Power BI), then calculate every formula. Returns workbook_base64 (formulas kept, values cached), file_name, content_type and a report.",
+        "consumes": [
+          "application/json"
+        ],
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "type": "object",
+              "properties": {
+                "workbook_base64": {
+                  "type": "string",
+                  "description": "The workbook (.xlsx or .xlsm) as base64.",
+                  "x-ms-summary": "Workbook base64"
+                },
+                "file_name": {
+                  "type": "string",
+                  "description": "The workbook's file name, such as Sales.xlsx; the result keeps it. Default workbook.xlsx.",
+                  "x-ms-summary": "File name"
+                },
+                "linked_workbooks": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "file_name",
+                      "workbook_base64"
+                    ],
+                    "properties": {
+                      "file_name": {
+                        "type": "string",
+                        "x-ms-summary": "File name"
+                      },
+                      "workbook_base64": {
+                        "type": "string",
+                        "x-ms-summary": "Workbook (base64)"
+                      }
+                    }
+                  },
+                  "description": "Workbooks its formulas link to, each {file_name, workbook_base64}; a link is matched by file name. Ones not sent are fetched when the service can.",
+                  "x-ms-summary": "Linked workbooks"
+                }
+              },
+              "required": [
+                "workbook_base64"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tool's result.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "workbook_base64": {
+                  "type": "string",
+                  "description": "The workbook, base64; use base64ToBinary() to save it as a file.",
+                  "x-ms-summary": "Workbook (base64)"
+                },
+                "file_name": {
+                  "type": "string",
+                  "x-ms-summary": "File name"
+                },
+                "content_type": {
+                  "type": "string",
+                  "x-ms-summary": "Content type"
+                },
+                "report": {
+                  "type": "object",
+                  "description": "What was calculated, refreshed or left as it was, and why."
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Started; poll the Location until the result comes back.",
+            "headers": {
+              "Location": {
+                "type": "string",
+                "description": "Where to poll."
+              },
+              "Retry-After": {
+                "type": "integer",
+                "description": "Seconds to wait."
+              }
+            }
+          },
+          "400": {
+            "description": "The arguments are wrong; the error says which.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "There is no such tool.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The file cannot be read as the tool needs.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A setting the tool needs is missing.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/refresh_and_recalculate_workbook/jobs": {
+      "post": {
+        "operationId": "RefreshAndRecalculateWorkbook",
+        "summary": "Refresh and recalculate workbook",
+        "description": "Refresh every table the service can (Power Query, then Power BI connected tables), then calculate every formula. Returns workbook_base64 (formulas kept, values cached), file_name, content_type and a report.",
+        "consumes": [
+          "application/json"
+        ],
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "type": "object",
+              "properties": {
+                "workbook_base64": {
+                  "type": "string",
+                  "description": "The workbook (.xlsx or .xlsm) as base64.",
+                  "x-ms-summary": "Workbook base64"
+                },
+                "file_name": {
+                  "type": "string",
+                  "description": "The workbook's file name, such as Sales.xlsx; the result keeps it. Default workbook.xlsx.",
+                  "x-ms-summary": "File name"
+                },
+                "linked_workbooks": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "file_name",
+                      "workbook_base64"
+                    ],
+                    "properties": {
+                      "file_name": {
+                        "type": "string",
+                        "x-ms-summary": "File name"
+                      },
+                      "workbook_base64": {
+                        "type": "string",
+                        "x-ms-summary": "Workbook (base64)"
+                      }
+                    }
+                  },
+                  "description": "Workbooks its formulas link to, each {file_name, workbook_base64}; a link is matched by file name. Ones not sent are fetched when the service can.",
+                  "x-ms-summary": "Linked workbooks"
+                }
+              },
+              "required": [
+                "workbook_base64"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tool's result.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "workbook_base64": {
+                  "type": "string",
+                  "description": "The workbook, base64; use base64ToBinary() to save it as a file.",
+                  "x-ms-summary": "Workbook (base64)"
+                },
+                "file_name": {
+                  "type": "string",
+                  "x-ms-summary": "File name"
+                },
+                "content_type": {
+                  "type": "string",
+                  "x-ms-summary": "Content type"
+                },
+                "report": {
+                  "type": "object",
+                  "description": "What was calculated, refreshed or left as it was, and why."
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Started; poll the Location until the result comes back.",
+            "headers": {
+              "Location": {
+                "type": "string",
+                "description": "Where to poll."
+              },
+              "Retry-After": {
+                "type": "integer",
+                "description": "Seconds to wait."
+              }
+            }
+          },
+          "400": {
+            "description": "The arguments are wrong; the error says which.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "There is no such tool.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The file cannot be read as the tool needs.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A setting the tool needs is missing.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/check_workbook_compatibility/jobs": {
+      "post": {
+        "operationId": "CheckWorkbookCompatibility",
+        "summary": "Check workbook compatibility",
+        "description": "Check, without changing it, whether a workbook and the workbooks it links to can be refreshed and calculated here. Returns ready and each finding.",
+        "consumes": [
+          "application/json"
+        ],
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "type": "object",
+              "properties": {
+                "workbook_base64": {
+                  "type": "string",
+                  "description": "The workbook (.xlsx or .xlsm) as base64.",
+                  "x-ms-summary": "Workbook base64"
+                },
+                "file_name": {
+                  "type": "string",
+                  "description": "The workbook's file name, such as Sales.xlsx; the result keeps it. Default workbook.xlsx.",
+                  "x-ms-summary": "File name"
+                },
+                "linked_workbooks": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "file_name",
+                      "workbook_base64"
+                    ],
+                    "properties": {
+                      "file_name": {
+                        "type": "string",
+                        "x-ms-summary": "File name"
+                      },
+                      "workbook_base64": {
+                        "type": "string",
+                        "x-ms-summary": "Workbook (base64)"
+                      }
+                    }
+                  },
+                  "description": "Workbooks its formulas link to, each {file_name, workbook_base64}; a link is matched by file name. Ones not sent are fetched when the service can.",
+                  "x-ms-summary": "Linked workbooks"
+                }
+              },
+              "required": [
+                "workbook_base64"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tool's result.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "ready": {
+                  "type": "boolean",
+                  "description": "True when nothing blocks a refresh and calculation.",
+                  "x-ms-summary": "Ready"
+                },
+                "workbooks": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  },
+                  "description": "Each workbook's findings, the root last.",
+                  "x-ms-summary": "Workbooks"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Started; poll the Location until the result comes back.",
+            "headers": {
+              "Location": {
+                "type": "string",
+                "description": "Where to poll."
+              },
+              "Retry-After": {
+                "type": "integer",
+                "description": "Seconds to wait."
+              }
+            }
+          },
+          "400": {
+            "description": "The arguments are wrong; the error says which.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "There is no such tool.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The file cannot be read as the tool needs.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A setting the tool needs is missing.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/convert_power_query_to_trino/jobs": {
+      "post": {
+        "operationId": "ConvertPowerQueryToTrino",
+        "summary": "Convert power query to trino",
+        "description": "Convert Power Query (M) code, sent as text or read from a workbook or Power BI file, to Trino SQL. Returns each query's SQL and columns, and each query left untouched with the reason.",
+        "consumes": [
+          "application/json"
+        ],
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "type": "object",
+              "properties": {
+                "m_code": {
+                  "type": "string",
+                  "description": "Power Query (M) code: a whole section, or one query's let expression. Send this or file_base64.",
+                  "x-ms-summary": "M code"
+                },
+                "file_base64": {
+                  "type": "string",
+                  "description": "An Excel workbook or Power BI file whose Power Query to convert, as base64. Send this or m_code.",
+                  "x-ms-summary": "File base64"
+                },
+                "file_name": {
+                  "type": "string",
+                  "description": "The file's name, needed with file_base64.",
+                  "x-ms-summary": "File name"
+                },
+                "query_name": {
+                  "type": "string",
+                  "description": "The name to give m_code when it is one query's expression rather than a section. Default Query.",
+                  "x-ms-summary": "Query name"
+                }
+              }
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tool's result.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "queries": {
+                  "type": "array",
+                  "x-ms-summary": "Queries",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "sql": {
+                        "type": "string"
+                      },
+                      "columns": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "connection": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "left_untouched": {
+                  "type": "array",
+                  "x-ms-summary": "Left untouched",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "reason": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Started; poll the Location until the result comes back.",
+            "headers": {
+              "Location": {
+                "type": "string",
+                "description": "Where to poll."
+              },
+              "Retry-After": {
+                "type": "integer",
+                "description": "Seconds to wait."
+              }
+            }
+          },
+          "400": {
+            "description": "The arguments are wrong; the error says which.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "There is no such tool.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The file cannot be read as the tool needs.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A setting the tool needs is missing.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/extract_power_query/jobs": {
+      "post": {
+        "operationId": "ExtractPowerQuery",
+        "summary": "Extract power query",
+        "description": "Extract the Power Query (M) code from an Excel workbook or Power BI file, without changing it. Returns the section and each query.",
+        "consumes": [
+          "application/json"
+        ],
+        "produces": [
+          "application/json"
+        ],
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "type": "object",
+              "properties": {
+                "file_base64": {
+                  "type": "string",
+                  "description": "The Excel workbook (.xlsx, .xlsm) or Power BI file (.pbix, .pbit) as base64.",
+                  "x-ms-summary": "File base64"
+                },
+                "file_name": {
+                  "type": "string",
+                  "description": "The file's name; its ending says what kind of file it is.",
+                  "x-ms-summary": "File name"
+                }
+              },
+              "required": [
+                "file_base64",
+                "file_name"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tool's result.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "file_kind": {
+                  "type": "string",
+                  "x-ms-summary": "File kind"
+                },
+                "section": {
+                  "type": "string",
+                  "description": "The whole section as the file keeps it, when it keeps one.",
+                  "x-ms-summary": "Section"
+                },
+                "queries": {
+                  "type": "array",
+                  "x-ms-summary": "Queries",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "expression": {
+                        "type": "string"
+                      },
+                      "is_shared_query": {
+                        "type": "boolean"
+                      },
+                      "table": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Started; poll the Location until the result comes back.",
+            "headers": {
+              "Location": {
+                "type": "string",
+                "description": "Where to poll."
+              },
+              "Retry-After": {
+                "type": "integer",
+                "description": "Seconds to wait."
+              }
+            }
+          },
+          "400": {
+            "description": "The arguments are wrong; the error says which.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "There is no such tool.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The file cannot be read as the tool needs.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A setting the tool needs is missing.",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "error": {
+                  "type": "string"
+                },
+                "error_kind": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "securityDefinitions": {
+    "function_key": {
+      "type": "apiKey",
+      "in": "header",
+      "name": "x-functions-key"
+    }
+  },
+  "security": [
+    {
+      "function_key": []
+    }
+  ]
+}
