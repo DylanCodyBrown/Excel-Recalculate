@@ -3,22 +3,34 @@
 
 Usage:
     python recalculate_workbook.py INPUT.xlsx OUTPUT.xlsx [--report REPORT.json]
+        [--search-folder FOLDER ...] [--save-linked-workbooks]
 
 What it does:
-    1. Reads every formula cell (openpyxl, read-only).
-    2. Decides which formulas can be calculated reliably: only functions verified
-       against workbooks saved by desktop Excel, no links to other workbooks, no
-       Excel table references, no names scoped to one sheet.
-    3. Calculates the workbook with the `formulas` engine, which orders the
-       calculation by following cell dependencies (as Excel does).
-    4. Excludes any cell that depends, directly or indirectly, on a cell that
-       could not be calculated reliably. We never write a guess.
-    5. Writes the results into the cached value of each formula cell by editing
-       only that cell in the sheet part of the archive. Formulas, styles, charts,
-       pivot tables and every other part keep their content unchanged.
-    6. Sets the workbook to fully recalculate when Excel opens it.
-    7. Writes OUTPUT atomically (temporary file, then replace) and prints a
-       coverage report listing every formula that was left untouched and why.
+    1. Follows links to other workbooks ("ping"): reads the workbook's external
+       link parts in Excel's [1], [2] ... order, finds each linked file, and
+       repeats for the files those link to, until the chain ends.
+    2. Copies the chain into a temporary folder with every link pointing at its
+       copy, so the calculation engine can follow it on any operating system.
+       The original files are only read.
+    3. Checks every formula in every workbook of the chain: only functions
+       verified against workbooks saved by desktop Excel, no Excel table
+       references, no names scoped to one sheet, no double negation, and so on.
+    4. Calculates ("pong") with the `formulas` engine. It builds one dependency
+       graph across the chain from the cells that are actually referenced, so
+       the ends of the chain are calculated first and only the cells needed
+       downstream are compiled.
+    5. Leaves untouched any formula that depends, directly or through other
+       cells or workbooks, on a cell that could not be calculated reliably.
+       We never write a guess.
+    6. Writes the results into the cached value of each formula cell, refreshes
+       the workbook's stored copy of linked values, sets the workbook to fully
+       recalculate when Excel opens it, and writes a hidden "_CalculationLog"
+       sheet (always the last sheet) listing every formula left untouched or
+       calculated to an error, and why. Formulas, styles, charts, pivot tables
+       and every other part keep their content unchanged.
+    7. Writes OUTPUT atomically (temporary file, then replace). With
+       --save-linked-workbooks it also writes each linked workbook in place,
+       ends of the chain first.
 
 Running it twice on the same input gives byte-identical output.
 """
@@ -37,11 +49,13 @@ import tempfile
 import zipfile
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Protocol
+from urllib.parse import unquote
 from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 
@@ -63,6 +77,14 @@ class CellAddress:
         return f"'{self.sheet_name}'!{self.coordinate}"
 
 
+@dataclass(frozen=True, order=True)
+class WorkbookCell:
+    """A cell in one workbook of a linked chain; `workbook` is its staged file name."""
+
+    workbook: str
+    address: CellAddress
+
+
 class ErrorValue(Enum):
     DIVIDE_BY_ZERO = "#DIV/0!"
     NOT_AVAILABLE = "#N/A"
@@ -73,7 +95,17 @@ class ErrorValue(Enum):
     VALUE = "#VALUE!"
 
 
+class EmptyCell(Enum):
+    EMPTY = "empty"
+
+
 CellValue = float | str | bool | ErrorValue
+EngineValue = CellValue | EmptyCell
+
+
+def as_formula_result(value: EngineValue) -> CellValue:
+    """A formula that points at an empty cell shows 0 in Excel."""
+    return 0.0 if isinstance(value, EmptyCell) else value
 
 
 class FormulaKind(Enum):
@@ -115,7 +147,7 @@ class WorkbookContents:
 
 class UnsupportedReason(Enum):
     UNVERIFIED_FUNCTION = "uses a function not verified against Excel"
-    EXTERNAL_WORKBOOK_REFERENCE = "refers to another workbook"
+    EXTERNAL_WORKBOOK_REFERENCE = "refers to a linked workbook that could not be found or read"
     EXCEL_TABLE_REFERENCE = "uses an Excel table reference"
     SHEET_SCOPED_NAME = "uses a name defined for one sheet only"
     UNDEFINED_NAME = "uses a name the workbook does not define"
@@ -126,6 +158,7 @@ class UnsupportedReason(Enum):
     ENGINE_COULD_NOT_LOAD_WORKBOOK = "the calculation engine could not load the workbook"
     CALCULATION_FAILED = "the calculation engine produced no usable result"
     DEPENDS_ON_UNSUPPORTED_CELL = "depends on a cell that could not be calculated reliably"
+    DEPENDS_ON_UNSUPPORTED_LINKED_CELL = "depends on a cell in a linked workbook that could not be calculated reliably"
     CELL_NOT_FOUND_IN_SHEET = "cell element not found in the sheet part"
 
 
@@ -135,6 +168,9 @@ class UnsupportedFormula:
     reasons: frozenset[UnsupportedReason]
     offending_names: frozenset[str]
 
+    def reasons_text(self) -> str:
+        return "; ".join(sorted(reason.value for reason in self.reasons))
+
     def to_json(self) -> dict[str, object]:
         return {
             "cell": str(self.cell.address),
@@ -142,6 +178,23 @@ class UnsupportedFormula:
             "reasons": sorted(reason.value for reason in self.reasons),
             "names": sorted(self.offending_names),
         }
+
+
+@dataclass(frozen=True)
+class ErrorResult:
+    cell: FormulaCell
+    error: ErrorValue
+
+
+@dataclass(frozen=True)
+class LinkedWorkbook:
+    number: int  # the N in [N]Sheet!A1
+    target: str  # the location exactly as the workbook stores it
+    resolved_path: Path | None
+    problem: str | None
+
+    def to_json(self) -> dict[str, object]:
+        return {"number": self.number, "target": self.target, "found": self.resolved_path is not None, "problem": self.problem}
 
 
 class RecalculationStatus(Enum):
@@ -157,6 +210,8 @@ class RecalculationReport:
     formula_count: int
     written_cell_count: int
     unsupported_formulas: tuple[UnsupportedFormula, ...]
+    error_results: tuple[ErrorResult, ...]
+    linked_workbooks: tuple[LinkedWorkbook, ...]
     functions_used: Mapping[str, int]
 
     def to_json(self) -> dict[str, object]:
@@ -167,8 +222,11 @@ class RecalculationReport:
             "formula_count": self.formula_count,
             "written_cell_count": self.written_cell_count,
             "unsupported_formula_count": len(self.unsupported_formulas),
+            "error_result_count": len(self.error_results),
+            "linked_workbooks": [link.to_json() for link in self.linked_workbooks],
             "functions_used": dict(sorted(self.functions_used.items())),
             "unsupported_formulas": [item.to_json() for item in self.unsupported_formulas],
+            "error_results": [{"cell": str(item.cell.address), "error": item.error.value} for item in self.error_results],
         }
 
 
@@ -268,9 +326,13 @@ class VerifiedFunctionCatalog:
 # ---------------------------------------------------------------------------
 
 STRING_LITERAL = re.compile(r'"(?:[^"]|"")*"')
-ERROR_LITERAL = re.compile(r"#(?:NULL!|DIV/0!|VALUE!|REF!|NAME\?|NUM!|N/A|GETTING_DATA|SPILL!|CALC!|FIELD!|BLOCKED!|CONNECT!|BUSY!|UNKNOWN!)", re.IGNORECASE)
+ERROR_LITERAL = re.compile(
+    r"#(?:NULL!|DIV/0!|VALUE!|REF!|NAME\?|NUM!|N/A|GETTING_DATA|SPILL!|CALC!|FIELD!|BLOCKED!|CONNECT!|BUSY!|UNKNOWN!)",
+    re.IGNORECASE,
+)
 QUOTED_SHEET_NAME = re.compile(r"'(?:[^']|'')*'")
-EXTERNAL_WORKBOOK_MARKER = re.compile(r"(?<![\w\]])\[(?:\d+|[^\[\]]*\.xl[a-z]{1,2})\]", re.IGNORECASE)
+EXTERNAL_WORKBOOK_MARKER = re.compile(r"(?<![\w\]])\[(\d+|[^\[\]]*\.xl[a-z]{1,2})\]", re.IGNORECASE)
+LINK_NUMBER_IN_QUOTED_SHEET = re.compile(r"^'\[(\d+)\]")
 FUNCTION_CALL = re.compile(r"(?<![\w.])([A-Za-z_][\w.]*)\s*\(")
 IDENTIFIER = re.compile(r"(?<![\w.$:#])([A-Za-z_\\][\w.]*)(?![\w.(!:$])")
 CELL_REFERENCE = re.compile(r"^[A-Z]{1,3}[0-9]{1,7}$")
@@ -283,23 +345,36 @@ FUNCTION_NAME_PREFIXES = ("_XLFN._XLWS.", "_XLFN.", "_XLWS.")
 class FormulaFindings:
     function_names: frozenset[str]
     names_used: frozenset[str]
-    refers_to_external_workbook: bool
+    linked_workbook_numbers: frozenset[int]
+    refers_to_unnumbered_workbook: bool
     uses_excel_table_reference: bool
     uses_double_negation: bool
 
 
 def analyze_formula_text(formula_text: str) -> FormulaFindings:
     without_strings = ERROR_LITERAL.sub("0", STRING_LITERAL.sub('""', formula_text))
-    refers_to_external_workbook = _contains_external_workbook_marker(without_strings)
+    link_markers = _link_markers(without_strings)
     without_sheet_names = QUOTED_SHEET_NAME.sub("Sheet", without_strings)
     without_external_markers = EXTERNAL_WORKBOOK_MARKER.sub("", without_sheet_names)
     return FormulaFindings(
         function_names=frozenset(_function_names(without_external_markers)),
         names_used=frozenset(_names_used(without_external_markers)),
-        refers_to_external_workbook=refers_to_external_workbook,
+        linked_workbook_numbers=frozenset(int(marker) for marker in link_markers if marker.isdigit()),
+        refers_to_unnumbered_workbook=any(not marker.isdigit() for marker in link_markers),
         uses_excel_table_reference="[" in without_external_markers,
         uses_double_negation=DOUBLE_NEGATION.search(without_strings) is not None,
     )
+
+
+def _link_markers(formula_without_strings: str) -> list[str]:
+    """Text inside [..] that names a linked workbook: a link number or a file name."""
+    quoted_sheet_names = QUOTED_SHEET_NAME.findall(formula_without_strings)
+    markers = EXTERNAL_WORKBOOK_MARKER.findall(QUOTED_SHEET_NAME.sub("Sheet", formula_without_strings))
+    for quoted in quoted_sheet_names:
+        if quoted.startswith("'["):
+            numbered = LINK_NUMBER_IN_QUOTED_SHEET.match(quoted)
+            markers.append(numbered.group(1) if numbered else quoted)
+    return markers
 
 
 def _names_used(formula_text: str) -> Iterable[str]:
@@ -308,12 +383,6 @@ def _names_used(formula_text: str) -> Iterable[str]:
         upper_word = word.upper()
         if upper_word not in BOOLEAN_LITERALS and not CELL_REFERENCE.match(upper_word):
             yield upper_word
-
-
-def _contains_external_workbook_marker(formula_without_strings: str) -> bool:
-    if EXTERNAL_WORKBOOK_MARKER.search(formula_without_strings):
-        return True
-    return any(name.startswith("'[") for name in QUOTED_SHEET_NAME.findall(formula_without_strings))
 
 
 def _function_names(formula_text: str) -> Iterable[str]:
@@ -330,33 +399,49 @@ def normalize_function_name(raw_name: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Workbook package structure (archive parts), shared by reader and writer
+# Workbook package structure (archive parts), shared by reader and writers
 # ---------------------------------------------------------------------------
 
 OFFICE_DOCUMENT_RELATIONSHIP = "/officeDocument"
 WORKSHEET_RELATIONSHIP = "/worksheet"
+EXTERNAL_LINK_RELATIONSHIP = "/externalLink"
 RELATIONSHIP_ID_ATTRIBUTE = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
 STRICT_RELATIONSHIP_ID_ATTRIBUTE = "{http://purl.oclc.org/ooxml/officeDocument/relationships}id"
+WORKBOOK_FILE_SUFFIXES = (".xlsx", ".xlsm")
+
+
+@dataclass(frozen=True)
+class ExternalLinkPart:
+    number: int
+    part_path: str
+    target: str
 
 
 @dataclass(frozen=True)
 class WorkbookPackage:
     workbook_part_path: str
     sheet_part_paths: Mapping[str, str]
+    external_links: tuple[ExternalLinkPart, ...]
     defined_names: tuple[DefinedName, ...]
     uses_1904_date_system: bool
 
     @classmethod
     def from_archive(cls, archive: zipfile.ZipFile) -> WorkbookPackage:
-        workbook_part_path = _target_of_relationship(archive, "_rels/.rels", "", OFFICE_DOCUMENT_RELATIONSHIP)
+        workbook_part_path = _target_of_relationship(archive, "_rels/.rels", OFFICE_DOCUMENT_RELATIONSHIP)
         workbook_root = ElementTree.fromstring(archive.read(workbook_part_path))
         relationship_targets = _relationship_targets(archive, workbook_part_path)
         return cls(
             workbook_part_path=workbook_part_path,
             sheet_part_paths=_sheet_part_paths(workbook_root, relationship_targets),
+            external_links=_external_links(archive, workbook_root, relationship_targets),
             defined_names=_defined_names(workbook_root),
             uses_1904_date_system=_uses_1904_date_system(workbook_root),
         )
+
+    @classmethod
+    def from_bytes(cls, workbook: bytes) -> WorkbookPackage:
+        with zipfile.ZipFile(BytesIO(workbook)) as archive:
+            return cls.from_archive(archive)
 
 
 def descendants_named(root: ElementTree.Element, local_name: str) -> Iterator[ElementTree.Element]:
@@ -364,17 +449,22 @@ def descendants_named(root: ElementTree.Element, local_name: str) -> Iterator[El
     return root.iterfind(f".//{{*}}{local_name}")
 
 
-def _relationships_part_path(part_path: str) -> str:
+def relationships_part_path(part_path: str) -> str:
     folder, name = posixpath.split(part_path)
     return posixpath.join(folder, "_rels", f"{name}.rels")
 
 
+def _relationship_elements(archive: zipfile.ZipFile, relationships_path: str) -> Iterator[ElementTree.Element]:
+    if relationships_path not in archive.namelist():
+        return iter(())
+    return descendants_named(ElementTree.fromstring(archive.read(relationships_path)), "Relationship")
+
+
 def _relationship_targets(archive: zipfile.ZipFile, source_part_path: str) -> dict[str, tuple[str, str]]:
-    """Map relationship identifier to (relationship type, resolved part path)."""
-    root = ElementTree.fromstring(archive.read(_relationships_part_path(source_part_path)))
+    """Map relationship identifier to (relationship type, resolved part path) for internal parts."""
     source_folder = posixpath.dirname(source_part_path)
     targets: dict[str, tuple[str, str]] = {}
-    for relationship in descendants_named(root, "Relationship"):
+    for relationship in _relationship_elements(archive, relationships_part_path(source_part_path)):
         if relationship.get("TargetMode") == "External":
             continue
         target = relationship.get("Target", "")
@@ -383,22 +473,43 @@ def _relationship_targets(archive: zipfile.ZipFile, source_part_path: str) -> di
     return targets
 
 
-def _target_of_relationship(archive: zipfile.ZipFile, relationships_path: str, source_folder: str, type_suffix: str) -> str:
-    root = ElementTree.fromstring(archive.read(relationships_path))
-    for relationship in descendants_named(root, "Relationship"):
+def _target_of_relationship(archive: zipfile.ZipFile, relationships_path: str, type_suffix: str) -> str:
+    for relationship in _relationship_elements(archive, relationships_path):
         if relationship.get("Type", "").endswith(type_suffix):
-            return posixpath.normpath(posixpath.join(source_folder, relationship.get("Target", "").lstrip("/")))
+            return posixpath.normpath(relationship.get("Target", "").lstrip("/"))
     raise WorkbookNotCalculable("the archive has no workbook part")
+
+
+def _relationship_id(element: ElementTree.Element) -> str:
+    return element.get(RELATIONSHIP_ID_ATTRIBUTE) or element.get(STRICT_RELATIONSHIP_ID_ATTRIBUTE) or ""
 
 
 def _sheet_part_paths(workbook_root: ElementTree.Element, relationship_targets: Mapping[str, tuple[str, str]]) -> dict[str, str]:
     paths: dict[str, str] = {}
     for sheet in descendants_named(workbook_root, "sheet"):
-        relationship_id = sheet.get(RELATIONSHIP_ID_ATTRIBUTE) or sheet.get(STRICT_RELATIONSHIP_ID_ATTRIBUTE) or ""
-        relationship_type, part_path = relationship_targets.get(relationship_id, ("", ""))
+        relationship_type, part_path = relationship_targets.get(_relationship_id(sheet), ("", ""))
         if relationship_type.endswith(WORKSHEET_RELATIONSHIP):
             paths[sheet.get("name", "")] = part_path
     return paths
+
+
+def _external_links(
+    archive: zipfile.ZipFile, workbook_root: ElementTree.Element, relationship_targets: Mapping[str, tuple[str, str]]
+) -> tuple[ExternalLinkPart, ...]:
+    """Links in Excel's numbering: the Nth externalReference element is [N]."""
+    links: list[ExternalLinkPart] = []
+    for number, reference in enumerate(descendants_named(workbook_root, "externalReference"), start=1):
+        relationship_type, part_path = relationship_targets.get(_relationship_id(reference), ("", ""))
+        if relationship_type.endswith(EXTERNAL_LINK_RELATIONSHIP):
+            links.append(ExternalLinkPart(number, part_path, _external_target_of(archive, part_path)))
+    return tuple(links)
+
+
+def _external_target_of(archive: zipfile.ZipFile, link_part_path: str) -> str:
+    for relationship in _relationship_elements(archive, relationships_part_path(link_part_path)):
+        if relationship.get("TargetMode") == "External":
+            return relationship.get("Target", "")
+    return ""
 
 
 def _defined_names(workbook_root: ElementTree.Element) -> tuple[DefinedName, ...]:
@@ -424,8 +535,7 @@ def _uses_1904_date_system(workbook_root: ElementTree.Element) -> bool:
 
 class OpenpyxlWorkbookReader:
     def read(self, workbook: bytes) -> WorkbookContents:
-        with zipfile.ZipFile(BytesIO(workbook)) as archive:
-            package = WorkbookPackage.from_archive(archive)
+        package = WorkbookPackage.from_bytes(workbook)
         loaded = load_workbook(BytesIO(workbook), read_only=True, data_only=False, keep_links=True)
         try:
             formula_cells = tuple(
@@ -478,6 +588,165 @@ def without_array_members(formula_cells: tuple[FormulaCell, ...]) -> tuple[Formu
 
 
 # ---------------------------------------------------------------------------
+# Linked workbooks: locate, discover the chain ("ping"), stage for the engine
+# ---------------------------------------------------------------------------
+
+
+def clean_link_target(target: str) -> str:
+    """Turn a stored link location (URL-encoded, file:, backslashes) into a plain path text."""
+    text = unquote(target).strip()
+    if text.lower().startswith("file:"):
+        text = re.sub(r"^file:/*", "/", text, flags=re.IGNORECASE)
+        if re.match(r"^/[A-Za-z]:", text):
+            text = text[1:]
+    return text
+
+
+class LinkedWorkbookLocator:
+    """Finds the file a link points at, trying the stored location first, then the file name."""
+
+    def __init__(self, search_folders: tuple[Path, ...] = ()) -> None:
+        self._search_folders = search_folders
+
+    def locate(self, target: str, linking_folder: Path) -> Path | None:
+        for candidate in self._candidates(clean_link_target(target), linking_folder):
+            if candidate.is_file() and candidate.suffix.lower() in WORKBOOK_FILE_SUFFIXES:
+                return candidate.resolve()
+        return None
+
+    def _candidates(self, location: str, linking_folder: Path) -> Iterator[Path]:
+        if not location:
+            return
+        if not _is_windows_specific(location):
+            stored = Path(location)
+            yield stored if stored.is_absolute() else linking_folder / stored
+        file_name = PureWindowsPath(location).name
+        for folder in (linking_folder, *self._search_folders):
+            yield folder / file_name
+
+
+def _is_windows_specific(location: str) -> bool:
+    return bool(re.match(r"^[A-Za-z]:", location)) or location.startswith("\\\\") or "\\" in location
+
+
+@dataclass(frozen=True)
+class ChainMember:
+    path: Path
+    staged_name: str
+    links: tuple[LinkedWorkbook, ...]
+
+    def available_link_numbers(self) -> frozenset[int]:
+        return frozenset(link.number for link in self.links if link.resolved_path is not None)
+
+
+@dataclass(frozen=True)
+class WorkbookChain:
+    members: tuple[ChainMember, ...]  # the root workbook first
+    upstream_paths_ends_first: tuple[Path, ...]
+
+    @property
+    def root(self) -> ChainMember:
+        return self.members[0]
+
+    def staged_name_of(self, path: Path) -> str | None:
+        return next((member.staged_name for member in self.members if member.path == path), None)
+
+
+class WorkbookChainDiscoverer:
+    """Follows links from the root until every chain ends, visiting each workbook once."""
+
+    def __init__(self, locator: LinkedWorkbookLocator, maximum_workbooks: int) -> None:
+        self._locator = locator
+        self._maximum_workbooks = maximum_workbooks
+
+    def discover(self, root_path: Path) -> WorkbookChain:
+        visit = _ChainVisit(self._locator, self._maximum_workbooks)
+        visit.add(root_path.resolve())
+        members = tuple(visit.members[path] for path in visit.discovery_order)
+        upstream = tuple(path for path in visit.finished_order if path != root_path.resolve())
+        return WorkbookChain(members, upstream)
+
+
+@dataclass
+class _ChainVisit:
+    locator: LinkedWorkbookLocator
+    maximum_workbooks: int
+    staged_names: dict[Path, str] = field(default_factory=dict)
+    members: dict[Path, ChainMember] = field(default_factory=dict)
+    discovery_order: list[Path] = field(default_factory=list)
+    finished_order: list[Path] = field(default_factory=list)
+
+    def add(self, path: Path) -> None:
+        self.staged_names[path] = f"workbook-{len(self.staged_names) + 1}.xlsx"
+        self.discovery_order.append(path)
+        link_parts = WorkbookPackage.from_bytes(path.read_bytes()).external_links
+        links = tuple(self._follow(link, path.parent) for link in link_parts)
+        self.members[path] = ChainMember(path, self.staged_names[path], links)
+        self.finished_order.append(path)
+
+    def _follow(self, link: ExternalLinkPart, linking_folder: Path) -> LinkedWorkbook:
+        located = self.locator.locate(link.target, linking_folder)
+        if located is None:
+            return LinkedWorkbook(link.number, link.target, None, "file not found")
+        if located not in self.staged_names:
+            problem = self._try_to_add(located)
+            if problem is not None:
+                return LinkedWorkbook(link.number, link.target, None, problem)
+        return LinkedWorkbook(link.number, link.target, located, None)
+
+    def _try_to_add(self, path: Path) -> str | None:
+        if len(self.staged_names) >= self.maximum_workbooks:
+            return f"limit of {self.maximum_workbooks} linked workbooks reached"
+        try:
+            self.add(path)
+        except (OSError, zipfile.BadZipFile, KeyError, ElementTree.ParseError, WorkbookNotCalculable) as error:
+            self.staged_names.pop(path, None)
+            if path in self.discovery_order:
+                self.discovery_order.remove(path)
+            return f"could not be read ({type(error).__name__})"
+        return None
+
+
+EXTERNAL_RELATIONSHIP_ELEMENT = re.compile(r"<(?:[\w.-]+:)?Relationship\b[^>]*>")
+TARGET_ATTRIBUTE = re.compile(r"""(\sTarget\s*=\s*)(["'])[^"']*\2""")
+
+
+def retarget_links(workbook: bytes, staged_targets: Mapping[int, str]) -> bytes:
+    """Point each numbered link at a staged file name; only link relationship parts change."""
+    package = WorkbookPackage.from_bytes(workbook)
+    replacements: dict[str, bytes] = {}
+    with zipfile.ZipFile(BytesIO(workbook)) as archive:
+        for link in package.external_links:
+            path = relationships_part_path(link.part_path)
+            new_target = staged_targets.get(link.number, f"missing-link-{link.number}.xlsx")
+            text = archive.read(path).decode("utf-8")
+            replacements[path] = _with_external_target(text, new_target).encode("utf-8")
+        return copy_archive(archive, replacements)
+
+
+def _with_external_target(relationships_text: str, new_target: str) -> str:
+    def retarget(element: re.Match[str]) -> str:
+        if "External" not in element.group(0):
+            return element.group(0)
+        return TARGET_ATTRIBUTE.sub(lambda attribute: f'{attribute.group(1)}"{escape(new_target)}"', element.group(0))
+
+    return EXTERNAL_RELATIONSHIP_ELEMENT.sub(retarget, relationships_text)
+
+
+def stage_chain(chain: WorkbookChain, folder: Path) -> Path:
+    """Copy every workbook of the chain into one folder with links pointing at the copies."""
+    staged_by_path = {member.path: member.staged_name for member in chain.members}
+    for member in chain.members:
+        targets = {
+            link.number: staged_by_path[link.resolved_path]
+            for link in member.links
+            if link.resolved_path is not None and link.resolved_path in staged_by_path
+        }
+        (folder / member.staged_name).write_bytes(retarget_links(member.path.read_bytes(), targets))
+    return folder / chain.root.staged_name
+
+
+# ---------------------------------------------------------------------------
 # Calculator (the `formulas` engine)
 # ---------------------------------------------------------------------------
 
@@ -487,46 +756,55 @@ ENGINE_KEY = re.compile(
 
 
 class DependencyGraph(Protocol):
-    def dependents_of(self, addresses: Iterable[CellAddress]) -> frozenset[CellAddress]: ...
+    def dependents_of(self, cells: Iterable[WorkbookCell]) -> frozenset[WorkbookCell]: ...
 
 
 @dataclass(frozen=True)
 class CalculationOutcome:
-    values: Mapping[CellAddress, CellValue]
+    values: Mapping[WorkbookCell, EngineValue]
     dependency_graph: DependencyGraph
 
 
 class Calculator(Protocol):
-    def calculate(self, workbook_path: Path, sheet_names: Iterable[str]) -> CalculationOutcome: ...
+    def calculate(self, root_path: Path, sheet_names_by_workbook: Mapping[str, tuple[str, ...]]) -> CalculationOutcome: ...
 
 
 @dataclass(frozen=True)
 class EngineKeyTranslator:
-    """Engine keys look like '[book.xlsx]SHEET'!A1 with the sheet name upper-cased."""
+    """Engine keys look like '[workbook-1.xlsx]SHEET'!A1 with the sheet name upper-cased."""
 
-    book_name: str
-    sheet_name_by_upper_case: Mapping[str, str]
+    sheet_names_by_workbook: Mapping[str, Mapping[str, str]]  # upper-case workbook -> upper-case sheet -> sheet
 
-    def addresses_of(self, engine_key: object) -> tuple[CellAddress, ...]:
+    @classmethod
+    def for_workbooks(cls, sheet_names_by_workbook: Mapping[str, tuple[str, ...]]) -> EngineKeyTranslator:
+        return cls({
+            workbook.upper(): {name.upper(): name for name in sheet_names}
+            for workbook, sheet_names in sheet_names_by_workbook.items()
+        })
+
+    def cells_of(self, engine_key: object) -> tuple[WorkbookCell, ...]:
         match = ENGINE_KEY.match(str(engine_key))
-        if match is None or match["book"].upper() != self.book_name.upper():
+        if match is None:
             return ()
-        sheet_name = self.sheet_name_by_upper_case.get(match["sheet"].replace("''", "'"))
+        workbook = match["book"].upper()
+        sheet_name = self.sheet_names_by_workbook.get(workbook, {}).get(match["sheet"].replace("''", "'"))
         if sheet_name is None:
             return ()
-        return tuple(CellAddress(sheet_name, coordinate) for coordinate in coordinates_in_range(match["reference"]))
+        return tuple(
+            WorkbookCell(workbook.lower(), CellAddress(sheet_name, coordinate))
+            for coordinate in coordinates_in_range(match["reference"])
+        )
 
 
 @dataclass(frozen=True)
 class EngineDependencyGraph:
     successors: Mapping[object, Mapping[object, object]]
-    node_by_address: Mapping[CellAddress, object]
+    node_by_cell: Mapping[WorkbookCell, object]
     translator: EngineKeyTranslator
 
-    def dependents_of(self, addresses: Iterable[CellAddress]) -> frozenset[CellAddress]:
-        start = [self.node_by_address[address] for address in addresses if address in self.node_by_address]
-        reached_nodes = self._reachable_from(start)
-        return frozenset(address for node in reached_nodes for address in self.translator.addresses_of(node))
+    def dependents_of(self, cells: Iterable[WorkbookCell]) -> frozenset[WorkbookCell]:
+        start = [self.node_by_cell[cell] for cell in cells if cell in self.node_by_cell]
+        return frozenset(found for node in self._reachable_from(start) for found in self.translator.cells_of(node))
 
     def _reachable_from(self, start: list[object]) -> set[object]:
         reached: set[object] = set()
@@ -540,43 +818,57 @@ class EngineDependencyGraph:
 
 
 class FormulasEngineCalculator:
-    def calculate(self, workbook_path: Path, sheet_names: Iterable[str]) -> CalculationOutcome:
+    def calculate(self, root_path: Path, sheet_names_by_workbook: Mapping[str, tuple[str, ...]]) -> CalculationOutcome:
         import formulas  # type: ignore[import-untyped]
 
         _silence_engine_logging()
         try:
-            model = formulas.ExcelModel().loads(str(workbook_path)).finish()
-            solution = model.calculate()
+            with _engine_progress_bars_disabled():
+                model = formulas.ExcelModel().loads(str(root_path)).finish()
+                solution = model.calculate()
         except Exception as error:  # the engine raises many unrelated types
             raise WorkbookNotCalculable(f"{type(error).__name__}: {error}") from error
-        translator = EngineKeyTranslator(workbook_path.name, {name.upper(): name for name in sheet_names})
+        translator = EngineKeyTranslator.for_workbooks(sheet_names_by_workbook)
         return CalculationOutcome(
             values=self._values_from(solution, translator),
             dependency_graph=self._dependency_graph_from(model.dsp.dmap.succ, translator),
         )
 
-    def _values_from(self, solution: Mapping[object, object], translator: EngineKeyTranslator) -> dict[CellAddress, CellValue]:
-        values: dict[CellAddress, CellValue] = {}
+    def _values_from(self, solution: Mapping[object, object], translator: EngineKeyTranslator) -> dict[WorkbookCell, EngineValue]:
+        values: dict[WorkbookCell, EngineValue] = {}
         for engine_key, engine_value in solution.items():
-            addresses = translator.addresses_of(engine_key)
-            for address, raw_value in zip(addresses, _flatten(engine_value)):
+            for cell, raw_value in zip(translator.cells_of(engine_key), _flatten(engine_value)):
                 converted = convert_engine_value(raw_value)
                 if converted is not None:
-                    values.setdefault(address, converted)
+                    values.setdefault(cell, converted)
         return values
 
-    def _dependency_graph_from(self, successors: Mapping[object, Mapping[object, object]], translator: EngineKeyTranslator) -> EngineDependencyGraph:
-        node_by_address = {
-            addresses[0]: node
-            for node in successors
-            if len(addresses := translator.addresses_of(node)) == 1
-        }
-        return EngineDependencyGraph(successors, node_by_address, translator)
+    def _dependency_graph_from(
+        self, successors: Mapping[object, Mapping[object, object]], translator: EngineKeyTranslator
+    ) -> EngineDependencyGraph:
+        node_by_cell = {cells[0]: node for node in successors if len(cells := translator.cells_of(node)) == 1}
+        return EngineDependencyGraph(successors, node_by_cell, translator)
 
 
 def _silence_engine_logging() -> None:
     for logger_name in ("formulas", "schedula"):
         logging.getLogger(logger_name).setLevel(logging.CRITICAL)
+
+
+@contextmanager
+def _engine_progress_bars_disabled() -> Iterator[None]:
+    """The engine draws progress bars on standard error; a service has no terminal to show them."""
+    import functools
+
+    import formulas.excel  # type: ignore[import-untyped]
+
+    progress_module = formulas.excel.tqdm
+    original = progress_module.tqdm
+    progress_module.tqdm = functools.partial(original, disable=True)
+    try:
+        yield
+    finally:
+        progress_module.tqdm = original
 
 
 def _flatten(engine_value: object) -> list[object]:
@@ -587,8 +879,8 @@ def _flatten(engine_value: object) -> list[object]:
     return flattened
 
 
-def convert_engine_value(raw_value: object) -> CellValue | None:
-    """Translate one engine value to a cell value; None means no usable result."""
+def convert_engine_value(raw_value: object) -> EngineValue | None:
+    """Translate one engine value; None means no usable result."""
     import numpy
     from formulas.tokens.operand import XlError  # type: ignore[import-untyped]
     from schedula import EMPTY  # type: ignore[import-untyped]
@@ -596,7 +888,7 @@ def convert_engine_value(raw_value: object) -> CellValue | None:
     if isinstance(raw_value, XlError):
         return _error_value_from_text(str(raw_value))
     if raw_value is EMPTY:
-        return 0.0  # a formula that points at an empty cell shows 0 in Excel
+        return EmptyCell.EMPTY
     if isinstance(raw_value, (bool, numpy.bool_)):
         return bool(raw_value)
     if isinstance(raw_value, (int, float, numpy.integer, numpy.floating)):
@@ -628,9 +920,6 @@ class CoverageAccumulator:
         self.reasons.setdefault(address, set()).add(reason)
         self.offending_names.setdefault(address, set()).update(names)
 
-    def unsupported_addresses(self) -> frozenset[CellAddress]:
-        return frozenset(self.reasons)
-
 
 @dataclass(frozen=True)
 class NameProblems:
@@ -646,11 +935,11 @@ class FormulaCoverageChecker:
     def __init__(self, catalog: FunctionCatalog) -> None:
         self._catalog = catalog
 
-    def find_statically_unsupported(self, contents: WorkbookContents) -> CoverageAccumulator:
+    def find_statically_unsupported(self, contents: WorkbookContents, available_link_numbers: frozenset[int]) -> CoverageAccumulator:
         accumulator = CoverageAccumulator()
-        name_problems = self._problems_of_defined_names(contents.defined_names)
+        name_problems = self._problems_of_defined_names(contents.defined_names, available_link_numbers)
         for cell in contents.formula_cells:
-            self._check_cell(cell, contents, name_problems, accumulator)
+            self._check_cell(cell, contents, name_problems, available_link_numbers, accumulator)
         return accumulator
 
     def _check_cell(
@@ -658,31 +947,33 @@ class FormulaCoverageChecker:
         cell: FormulaCell,
         contents: WorkbookContents,
         name_problems: Mapping[str, NameProblems],
+        available_link_numbers: frozenset[int],
         accumulator: CoverageAccumulator,
     ) -> None:
         if cell.kind is FormulaKind.WHAT_IF_DATA_TABLE:
             accumulator.add(cell.address, UnsupportedReason.WHAT_IF_DATA_TABLE)
             return
-        if contents.uses_1904_date_system:
-            accumulator.add(cell.address, UnsupportedReason.DATE_SYSTEM_1904)
         if cell.formula_text.strip() == "=":
             accumulator.add(cell.address, UnsupportedReason.EMPTY_FORMULA)
             return
+        if contents.uses_1904_date_system:
+            accumulator.add(cell.address, UnsupportedReason.DATE_SYSTEM_1904)
         findings = analyze_formula_text(cell.formula_text)
-        for reason, names in self._problems_of_findings(findings, name_problems):
+        for reason, names in self._problems_of_findings(findings, name_problems, available_link_numbers):
             accumulator.add(cell.address, reason, names)
         undefined = findings.names_used - defined_name_keys(contents.defined_names)
         if undefined:
             accumulator.add(cell.address, UnsupportedReason.UNDEFINED_NAME, undefined)
 
     def _problems_of_findings(
-        self, findings: FormulaFindings, name_problems: Mapping[str, NameProblems]
+        self, findings: FormulaFindings, name_problems: Mapping[str, NameProblems], available_link_numbers: frozenset[int]
     ) -> Iterable[tuple[UnsupportedReason, frozenset[str]]]:
         unverified = frozenset(name for name in findings.function_names if not self._catalog.is_verified(name))
         if unverified:
             yield UnsupportedReason.UNVERIFIED_FUNCTION, unverified
-        if findings.refers_to_external_workbook:
-            yield UnsupportedReason.EXTERNAL_WORKBOOK_REFERENCE, frozenset()
+        missing_links = findings.linked_workbook_numbers - available_link_numbers
+        if missing_links or findings.refers_to_unnumbered_workbook:
+            yield UnsupportedReason.EXTERNAL_WORKBOOK_REFERENCE, frozenset(f"[{number}]" for number in missing_links)
         if findings.uses_excel_table_reference:
             yield UnsupportedReason.EXCEL_TABLE_REFERENCE, frozenset()
         if findings.uses_double_negation:
@@ -691,39 +982,51 @@ class FormulaCoverageChecker:
             for reason in name_problems[identifier].reasons:
                 yield reason, name_problems[identifier].offending_names | {identifier}
 
-    def _problems_of_defined_names(self, defined_names: Iterable[DefinedName]) -> dict[str, NameProblems]:
+    def _problems_of_defined_names(
+        self, defined_names: Iterable[DefinedName], available_link_numbers: frozenset[int]
+    ) -> dict[str, NameProblems]:
         """Problems of each name, following names that refer to other names."""
         by_name = {name.name.upper(): name for name in defined_names if not name.name.startswith("_xlnm.")}
-        problems: dict[str, NameProblems] = {}
-        for upper_name in by_name:
-            problems[upper_name] = self._problems_of_name(upper_name, by_name, frozenset())
+        problems = {
+            upper_name: self._problems_of_name(upper_name, by_name, available_link_numbers, frozenset())
+            for upper_name in by_name
+        }
         return {name: found for name, found in problems.items() if found.reasons}
 
-    def _problems_of_name(self, upper_name: str, by_name: Mapping[str, DefinedName], visiting: frozenset[str]) -> NameProblems:
+    def _problems_of_name(
+        self, upper_name: str, by_name: Mapping[str, DefinedName], available_link_numbers: frozenset[int], visiting: frozenset[str]
+    ) -> NameProblems:
         defined = by_name[upper_name]
         if defined.scoped_to_one_sheet:
             return NameProblems(frozenset({UnsupportedReason.SHEET_SCOPED_NAME}), frozenset({defined.name}))
         findings = analyze_formula_text(defined.formula_text)
         reasons: set[UnsupportedReason] = set()
         names: set[str] = set()
-        for reason, offending in self._problems_of_findings(findings, {}):
+        for reason, offending in self._problems_of_findings(findings, {}, available_link_numbers):
             reasons.add(reason)
             names.update(offending)
         for referenced in (findings.names_used & by_name.keys()) - visiting - {upper_name}:
-            nested = self._problems_of_name(referenced, by_name, visiting | {upper_name})
+            nested = self._problems_of_name(referenced, by_name, available_link_numbers, visiting | {upper_name})
             reasons.update(nested.reasons)
             names.update(nested.offending_names)
         return NameProblems(frozenset(reasons), frozenset(names))
 
 
 # ---------------------------------------------------------------------------
-# Cached value writer (edits only the value of each target cell)
+# Writing values into the archive (only the value of each target cell changes)
 # ---------------------------------------------------------------------------
 
-CELL_ELEMENT = re.compile(
-    r"<(?P<prefix>(?:[A-Za-z_][\w.-]*:)?)c(?=[\s/>])(?P<attributes>[^>]*?)(?:/>|(?<!/)>(?P<body>.*?)</(?P=prefix)c>)",
-    re.DOTALL,
-)
+
+def cell_element_pattern(local_name: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"<(?P<prefix>(?:[A-Za-z_][\w.-]*:)?){local_name}(?=[\s/>])(?P<attributes>[^>]*?)"
+        rf"(?:/>|(?<!/)>(?P<body>.*?)</(?P=prefix){local_name}>)",
+        re.DOTALL,
+    )
+
+
+SHEET_CELL_ELEMENT = cell_element_pattern("c")
+LINKED_CACHE_CELL_ELEMENT = cell_element_pattern("cell")
 REFERENCE_ATTRIBUTE = re.compile(r"""\sr\s*=\s*["']([^"']+)["']""")
 TYPE_ATTRIBUTE = re.compile(r"""\st\s*=\s*["'][^"']*["']""")
 # Characters XML cannot carry (or would normalize) are stored as _xHHHH_ (ISO/IEC 29500 ST_Xstring).
@@ -736,16 +1039,15 @@ ELEMENTS_AFTER_CALCULATION_PROPERTIES = (
 )
 
 
-@dataclass(frozen=True)
-class WriteOutcome:
-    workbook: bytes
-    written: frozenset[CellAddress]
-
-
 def format_number(number: float) -> str:
     if number.is_integer() and abs(number) < 1e15:
         return str(int(number))
     return repr(number)
+
+
+def encode_excel_text(text: str) -> str:
+    protected = LITERAL_ESCAPE_LOOKALIKE.sub(r"_x005F_\1", text)
+    return CHARACTERS_NEEDING_EXCEL_ESCAPE.sub(lambda match: f"_x{ord(match.group(0)):04X}_", protected)
 
 
 @dataclass(frozen=True)
@@ -766,52 +1068,17 @@ class StoredValue:
         return cls(None, format_number(value))
 
 
-def encode_excel_text(text: str) -> str:
-    protected = LITERAL_ESCAPE_LOOKALIKE.sub(r"_x005F_\1", text)
-    return CHARACTERS_NEEDING_EXCEL_ESCAPE.sub(lambda match: f"_x{ord(match.group(0)):04X}_", protected)
+class CellValueEditor:
+    """Rewrites the cached value of chosen cells in one part; nothing else changes."""
 
-
-class CachedValueWriter:
-    def write(self, workbook: bytes, values: Mapping[CellAddress, CellValue]) -> WriteOutcome:
-        with zipfile.ZipFile(BytesIO(workbook)) as source:
-            package = WorkbookPackage.from_archive(source)
-            replacements, written = self._new_part_contents(source, package, values)
-            return WriteOutcome(self._copy_archive(source, replacements), frozenset(written))
-
-    def _new_part_contents(
-        self, source: zipfile.ZipFile, package: WorkbookPackage, values: Mapping[CellAddress, CellValue]
-    ) -> tuple[dict[str, bytes], set[CellAddress]]:
-        replacements: dict[str, bytes] = {}
-        written: set[CellAddress] = set()
-        for sheet_name, part_path in package.sheet_part_paths.items():
-            sheet_values = {address.coordinate: value for address, value in values.items() if address.sheet_name == sheet_name}
-            if not sheet_values:
-                continue
-            new_text, written_coordinates = SheetValueEditor(sheet_values).edit(source.read(part_path).decode("utf-8"))
-            replacements[part_path] = new_text.encode("utf-8")
-            written.update(CellAddress(sheet_name, coordinate) for coordinate in written_coordinates)
-        workbook_text = source.read(package.workbook_part_path).decode("utf-8")
-        replacements[package.workbook_part_path] = request_full_calculation_on_load(workbook_text).encode("utf-8")
-        return replacements, written
-
-    def _copy_archive(self, source: zipfile.ZipFile, replacements: Mapping[str, bytes]) -> bytes:
-        output = BytesIO()
-        with zipfile.ZipFile(output, "w") as target:
-            target.comment = source.comment
-            for entry in source.infolist():
-                target.writestr(entry, replacements.get(entry.filename, source.read(entry.filename)))
-        return output.getvalue()
-
-
-class SheetValueEditor:
-    """Rewrites the cached value of chosen cells in one sheet part; nothing else changes."""
-
-    def __init__(self, values_by_coordinate: Mapping[str, CellValue]) -> None:
+    def __init__(self, values_by_coordinate: Mapping[str, CellValue], element_pattern: re.Pattern[str], element_name: str) -> None:
         self._values = values_by_coordinate
+        self._pattern = element_pattern
+        self._element_name = element_name
         self._written: set[str] = set()
 
-    def edit(self, sheet_text: str) -> tuple[str, frozenset[str]]:
-        edited = CELL_ELEMENT.sub(self._rewrite_cell_if_targeted, sheet_text)
+    def edit(self, part_text: str) -> tuple[str, frozenset[str]]:
+        edited = self._pattern.sub(self._rewrite_cell_if_targeted, part_text)
         return edited, frozenset(self._written)
 
     def _rewrite_cell_if_targeted(self, cell: re.Match[str]) -> str:
@@ -820,14 +1087,20 @@ class SheetValueEditor:
         if coordinate is None or coordinate not in self._values:
             return cell.group(0)
         self._written.add(coordinate)
-        return rewrite_cell_element(cell["prefix"], cell["attributes"], cell["body"] or "", StoredValue.of(self._values[coordinate]))
+        stored = StoredValue.of(self._values[coordinate])
+        return rewrite_cell_element(self._element_name, cell["prefix"], cell["attributes"], cell["body"] or "", stored)
 
 
-def rewrite_cell_element(prefix: str, attributes: str, body: str, stored: StoredValue) -> str:
+def sheet_value_editor(values_by_coordinate: Mapping[str, CellValue]) -> CellValueEditor:
+    return CellValueEditor(values_by_coordinate, SHEET_CELL_ELEMENT, "c")
+
+
+def rewrite_cell_element(element_name: str, prefix: str, attributes: str, body: str, stored: StoredValue) -> str:
     attributes_without_type = TYPE_ATTRIBUTE.sub("", attributes).rstrip()
     type_attribute = f' t="{stored.type_code}"' if stored.type_code else ""
     value_element = f"<{prefix}v>{stored.text}</{prefix}v>"
-    return f"<{prefix}c{attributes_without_type}{type_attribute}>{insert_value_element(prefix, body, value_element)}</{prefix}c>"
+    new_body = insert_value_element(prefix, body, value_element)
+    return f"<{prefix}{element_name}{attributes_without_type}{type_attribute}>{new_body}</{prefix}{element_name}>"
 
 
 def insert_value_element(prefix: str, body: str, value_element: str) -> str:
@@ -864,64 +1137,352 @@ def _insert_calculation_properties(workbook_text: str) -> str:
     return workbook_text[:closing] + element + workbook_text[closing:]
 
 
+SHEET_NAME_ELEMENT = re.compile(r"""<(?:[\w.-]+:)?sheetName\s+val\s*=\s*(["'])(.*?)\1""")
+LINKED_SHEET_DATA = re.compile(
+    r"""(?P<open><(?P<prefix>(?:[\w.-]+:)?)sheetData\s[^>]*?sheetId\s*=\s*["'](?P<sheet_index>\d+)["'][^>]*?(?<!/)>)"""
+    r"""(?P<body>.*?)(?P<close></(?P=prefix)sheetData>)""",
+    re.DOTALL,
+)
+
+
+def unescape_xml_text(text: str) -> str:
+    return text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&apos;", "'").replace("&amp;", "&")
+
+
+class LinkedValueCacheEditor:
+    """Refreshes the copy of linked values a workbook keeps (Excel recalculates from it when the source is closed)."""
+
+    def __init__(self, values: Mapping[CellAddress, CellValue]) -> None:
+        self._values = values
+
+    def edit(self, link_part_text: str) -> str:
+        sheet_names = [unescape_xml_text(match.group(2)) for match in SHEET_NAME_ELEMENT.finditer(link_part_text)]
+        return LINKED_SHEET_DATA.sub(lambda match: self._edit_sheet(match, sheet_names), link_part_text)
+
+    def _edit_sheet(self, sheet_data: re.Match[str], sheet_names: list[str]) -> str:
+        index = int(sheet_data["sheet_index"])
+        if index >= len(sheet_names):
+            return sheet_data.group(0)
+        sheet_values = {
+            address.coordinate: value for address, value in self._values.items() if address.sheet_name.upper() == sheet_names[index].upper()
+        }
+        edited, _ = CellValueEditor(sheet_values, LINKED_CACHE_CELL_ELEMENT, "cell").edit(sheet_data["body"])
+        return sheet_data["open"] + edited + sheet_data["close"]
+
+
+@dataclass(frozen=True)
+class WorkbookUpdate:
+    formula_values: Mapping[CellAddress, CellValue]
+    linked_values_by_link_part: Mapping[str, Mapping[CellAddress, CellValue]]
+
+
+@dataclass(frozen=True)
+class WriteOutcome:
+    workbook: bytes
+    written: frozenset[CellAddress]
+
+
+def copy_archive(source: zipfile.ZipFile, replacements: Mapping[str, bytes], additions: Mapping[str, bytes] | None = None) -> bytes:
+    """Copy every entry in order with its original settings; replaced entries get new content."""
+    output = BytesIO()
+    with zipfile.ZipFile(output, "w") as target:
+        target.comment = source.comment
+        for entry in source.infolist():
+            target.writestr(entry, replacements.get(entry.filename, source.read(entry.filename)))
+        for name, content in (additions or {}).items():
+            target.writestr(zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0)), content, compress_type=zipfile.ZIP_DEFLATED)
+    return output.getvalue()
+
+
+class CachedValueWriter:
+    def write(self, workbook: bytes, update: WorkbookUpdate) -> WriteOutcome:
+        with zipfile.ZipFile(BytesIO(workbook)) as source:
+            package = WorkbookPackage.from_archive(source)
+            replacements, written = self._sheet_replacements(source, package, update.formula_values)
+            replacements.update(self._linked_cache_replacements(source, update.linked_values_by_link_part))
+            workbook_text = source.read(package.workbook_part_path).decode("utf-8")
+            replacements[package.workbook_part_path] = request_full_calculation_on_load(workbook_text).encode("utf-8")
+            return WriteOutcome(copy_archive(source, replacements), frozenset(written))
+
+    def _sheet_replacements(
+        self, source: zipfile.ZipFile, package: WorkbookPackage, values: Mapping[CellAddress, CellValue]
+    ) -> tuple[dict[str, bytes], set[CellAddress]]:
+        replacements: dict[str, bytes] = {}
+        written: set[CellAddress] = set()
+        for sheet_name, part_path in package.sheet_part_paths.items():
+            sheet_values = {address.coordinate: value for address, value in values.items() if address.sheet_name == sheet_name}
+            if not sheet_values:
+                continue
+            new_text, written_coordinates = sheet_value_editor(sheet_values).edit(source.read(part_path).decode("utf-8"))
+            replacements[part_path] = new_text.encode("utf-8")
+            written.update(CellAddress(sheet_name, coordinate) for coordinate in written_coordinates)
+        return replacements, written
+
+    def _linked_cache_replacements(
+        self, source: zipfile.ZipFile, values_by_link_part: Mapping[str, Mapping[CellAddress, CellValue]]
+    ) -> dict[str, bytes]:
+        return {
+            part_path: LinkedValueCacheEditor(values).edit(source.read(part_path).decode("utf-8")).encode("utf-8")
+            for part_path, values in values_by_link_part.items()
+            if values
+        }
+
+
+# ---------------------------------------------------------------------------
+# Hidden calculation log sheet
+# ---------------------------------------------------------------------------
+
+CALCULATION_LOG_SHEET_NAME = "_CalculationLog"
+WORKSHEET_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
+MAXIMUM_CELL_TEXT_LENGTH = 32767
+MAXIMUM_LOG_ROWS = 1_000_000
+LogCell = str | int
+
+
+def calculation_log_rows(report: RecalculationReport) -> list[list[LogCell]]:
+    rows: list[list[LogCell]] = [
+        ["Calculation log written by recalculate_workbook.py"],
+        ["Status", report.status.value],
+        ["Formulas", report.formula_count],
+        ["Cached values written", report.written_cell_count],
+        ["Formulas left untouched", len(report.unsupported_formulas)],
+        ["Formulas that calculated to an error", len(report.error_results)],
+        [],
+        ["Linked workbook", "Stored location", "Outcome"],
+    ]
+    rows += [[f"[{link.number}]", link.target, "found" if link.problem is None else link.problem] for link in report.linked_workbooks]
+    rows += [[], ["Sheet", "Cell", "Formula", "Outcome", "Reason", "Details"]]
+    rows += [
+        [item.cell.address.sheet_name, item.cell.address.coordinate, item.cell.formula_text, "left untouched", item.reasons_text(), ", ".join(sorted(item.offending_names))]
+        for item in report.unsupported_formulas
+    ]
+    rows += [
+        [item.cell.address.sheet_name, item.cell.address.coordinate, item.cell.formula_text, "calculated to an error", item.error.value, ""]
+        for item in report.error_results
+    ]
+    return rows if len(rows) <= MAXIMUM_LOG_ROWS else rows[:MAXIMUM_LOG_ROWS] + [["(log truncated)"]]
+
+
+def calculation_log_sheet_xml(rows: list[list[LogCell]]) -> str:
+    row_elements = "".join(_log_row_xml(number, values) for number, values in enumerate(rows, start=1) if values)
+    columns = '<cols><col min="1" max="1" width="36" customWidth="1"/><col min="2" max="2" width="16" customWidth="1"/>' \
+              '<col min="3" max="3" width="60" customWidth="1"/><col min="4" max="6" width="40" customWidth="1"/></cols>'
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f"{columns}<sheetData>{row_elements}</sheetData></worksheet>"
+    )
+
+
+def _log_row_xml(row_number: int, values: list[LogCell]) -> str:
+    cells = "".join(
+        _log_cell_xml(f"{get_column_letter(column)}{row_number}", value)
+        for column, value in enumerate(values, start=1)
+        if value != ""
+    )
+    return f'<row r="{row_number}">{cells}</row>'
+
+
+def _log_cell_xml(coordinate: str, value: LogCell) -> str:
+    if isinstance(value, int):
+        return f'<c r="{coordinate}"><v>{value}</v></c>'
+    text = escape(encode_excel_text(value[:MAXIMUM_CELL_TEXT_LENGTH]))
+    return f'<c r="{coordinate}" t="inlineStr"><is><t xml:space="preserve">{text}</t></is></c>'
+
+
+class CalculationLogWriter:
+    """Writes the log as a hidden last sheet, replacing the log of an earlier run."""
+
+    def write(self, workbook: bytes, report: RecalculationReport) -> bytes:
+        sheet_xml = calculation_log_sheet_xml(calculation_log_rows(report)).encode("utf-8")
+        with zipfile.ZipFile(BytesIO(workbook)) as source:
+            package = WorkbookPackage.from_archive(source)
+            existing = package.sheet_part_paths.get(CALCULATION_LOG_SHEET_NAME)
+            if existing is not None:
+                return copy_archive(source, {existing: sheet_xml})
+            return self._add_sheet(source, package, sheet_xml)
+
+    def _add_sheet(self, source: zipfile.ZipFile, package: WorkbookPackage, sheet_xml: bytes) -> bytes:
+        names = set(source.namelist())
+        part_path = next(f"xl/worksheets/sheet{number}.xml" for number in range(1, len(names) + 2) if f"xl/worksheets/sheet{number}.xml" not in names)
+        workbook_rels_path = relationships_part_path(package.workbook_part_path)
+        rels_text = source.read(workbook_rels_path).decode("utf-8")
+        relationship_id = _unused_relationship_id(rels_text)
+        workbook_text = source.read(package.workbook_part_path).decode("utf-8")
+        replacements = {
+            package.workbook_part_path: _with_hidden_sheet_entry(workbook_text, relationship_id).encode("utf-8"),
+            workbook_rels_path: _with_worksheet_relationship(rels_text, relationship_id, posixpath.relpath(part_path, posixpath.dirname(package.workbook_part_path))).encode("utf-8"),
+            "[Content_Types].xml": _with_worksheet_content_type(source.read("[Content_Types].xml").decode("utf-8"), part_path).encode("utf-8"),
+        }
+        return copy_archive(source, replacements, {part_path: sheet_xml})
+
+
+def _unused_relationship_id(rels_text: str) -> str:
+    used = set(re.findall(r"""\sId\s*=\s*["']([^"']+)["']""", rels_text))
+    return next(f"rId{number}" for number in range(1, len(used) + 2) if f"rId{number}" not in used)
+
+
+def _with_hidden_sheet_entry(workbook_text: str, relationship_id: str) -> str:
+    first_sheet = re.search(r"<(?P<prefix>(?:[\w.-]+:)?)sheet\s[^>]*?\s(?P<relationship_prefix>[\w.-]+):id\s*=", workbook_text)
+    if first_sheet is None:
+        raise WorkbookNotCalculable("the workbook part lists no sheets")
+    sheet_ids = [int(found) for found in re.findall(r"""<(?:[\w.-]+:)?sheet\s[^>]*?sheetId\s*=\s*["'](\d+)["']""", workbook_text)]
+    prefix = first_sheet["prefix"]
+    entry = (
+        f'<{prefix}sheet name="{CALCULATION_LOG_SHEET_NAME}" sheetId="{max(sheet_ids, default=0) + 1}" state="hidden" '
+        f'{first_sheet["relationship_prefix"]}:id="{relationship_id}"/>'
+    )
+    closing = workbook_text.find(f"</{prefix}sheets>")
+    return workbook_text[:closing] + entry + workbook_text[closing:]
+
+
+def _with_worksheet_relationship(rels_text: str, relationship_id: str, target: str) -> str:
+    worksheet_type = re.search(r"""Type\s*=\s*["']([^"']*/worksheet)["']""", rels_text)
+    relationship_type = worksheet_type.group(1) if worksheet_type else "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
+    entry = f'<Relationship Id="{relationship_id}" Type="{relationship_type}" Target="{target}"/>'
+    closing = rels_text.rfind("</Relationships>")
+    return rels_text[:closing] + entry + rels_text[closing:]
+
+
+def _with_worksheet_content_type(content_types_text: str, part_path: str) -> str:
+    entry = f'<Override PartName="/{part_path}" ContentType="{WORKSHEET_CONTENT_TYPE}"/>'
+    closing = content_types_text.rfind("</Types>")
+    return content_types_text[:closing] + entry + content_types_text[closing:]
+
+
 # ---------------------------------------------------------------------------
 # Pipeline
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class CheckedMember:
+    member: ChainMember
+    contents: WorkbookContents
+    unsupported: CoverageAccumulator
+
+    def unsupported_cells(self) -> set[WorkbookCell]:
+        return {
+            WorkbookCell(self.member.staged_name, address)
+            for cell in self.contents.formula_cells
+            if cell.address in self.unsupported.reasons
+            for address in cell.covered_addresses()
+        }
+
+
+@dataclass(frozen=True)
+class ReliableResults:
+    formula_values: dict[CellAddress, CellValue]
+    linked_values_by_link_part: dict[str, dict[CellAddress, CellValue]]
+
+
 class WorkbookRecalculator:
-    def __init__(self, reader: OpenpyxlWorkbookReader, checker: FormulaCoverageChecker, calculator: Calculator, writer: CachedValueWriter) -> None:
+    def __init__(
+        self,
+        reader: OpenpyxlWorkbookReader,
+        checker: FormulaCoverageChecker,
+        calculator: Calculator,
+        discoverer: WorkbookChainDiscoverer,
+        writer: CachedValueWriter,
+        log_writer: CalculationLogWriter,
+    ) -> None:
         self._reader = reader
         self._checker = checker
         self._calculator = calculator
+        self._discoverer = discoverer
         self._writer = writer
+        self._log_writer = log_writer
+
+    def discover_chain(self, input_path: Path) -> WorkbookChain:
+        return self._discoverer.discover(input_path)
 
     def recalculate(self, input_path: Path, output_path: Path) -> RecalculationReport:
-        workbook = input_path.read_bytes()
-        contents = self._reader.read(workbook)
-        unsupported = self._checker.find_statically_unsupported(contents)
-        values = self._calculate_reliable_values(input_path, contents, unsupported)
-        outcome = self._writer.write(workbook, values)
-        self._mark_cells_not_written(contents, values, outcome.written, unsupported)
-        save_atomically(output_path, outcome.workbook)
-        return build_report(input_path, output_path, contents, outcome.written, unsupported)
+        chain = self._discoverer.discover(input_path)
+        checked = [self._check(member) for member in chain.members]
+        root = checked[0]
+        with tempfile.TemporaryDirectory(prefix="recalculate-") as folder:
+            results = self._calculate_reliable_results(stage_chain(chain, Path(folder)), checked)
+        outcome = self._writer.write(input_path.read_bytes(), WorkbookUpdate(results.formula_values, results.linked_values_by_link_part))
+        self._mark_cells_not_written(root.contents, results.formula_values, outcome.written, root.unsupported)
+        report = build_report(input_path, output_path, root.contents, outcome.written, results.formula_values, root.unsupported, chain.root.links)
+        save_atomically(output_path, self._log_writer.write(outcome.workbook, report))
+        return report
 
-    def _calculate_reliable_values(
-        self, input_path: Path, contents: WorkbookContents, unsupported: CoverageAccumulator
-    ) -> dict[CellAddress, CellValue]:
+    def _check(self, member: ChainMember) -> CheckedMember:
+        contents = self._reader.read(member.path.read_bytes())
+        return CheckedMember(member, contents, self._checker.find_statically_unsupported(contents, member.available_link_numbers()))
+
+    def _calculate_reliable_results(self, staged_root: Path, checked: list[CheckedMember]) -> ReliableResults:
+        root = checked[0]
+        sheet_names = {item.member.staged_name: item.contents.sheet_names for item in checked}
         try:
-            calculation = self._calculator.calculate(input_path, contents.sheet_names)
+            calculation = self._calculator.calculate(staged_root, sheet_names)
         except WorkbookNotCalculable as error:
-            for cell in contents.formula_cells:
-                unsupported.add(cell.address, UnsupportedReason.ENGINE_COULD_NOT_LOAD_WORKBOOK, {str(error)[:200]})
-            return {}
-        self._mark_cells_without_result(contents, calculation.values, unsupported)
-        self._mark_dependents_of_unsupported(contents, calculation.dependency_graph, unsupported)
-        excluded = unsupported.unsupported_addresses()
-        return {
-            address: calculation.values[address]
-            for cell in contents.formula_cells
-            if cell.address not in excluded
-            for address in cell.covered_addresses()
-            if address in calculation.values
-        }
+            for cell in root.contents.formula_cells:
+                root.unsupported.add(cell.address, UnsupportedReason.ENGINE_COULD_NOT_LOAD_WORKBOOK, {str(error)[:200]})
+            return ReliableResults({}, {})
+        root_values = {cell.address: value for cell, value in calculation.values.items() if cell.workbook == root.member.staged_name}
+        self._mark_cells_without_result(root.contents, root_values, root.unsupported)
+        self._mark_dependents(checked, calculation.dependency_graph)
+        return ReliableResults(
+            formula_values=self._reliable_formula_values(root, root_values),
+            linked_values_by_link_part=self._reliable_linked_values(checked, calculation),
+        )
 
     def _mark_cells_without_result(
-        self, contents: WorkbookContents, values: Mapping[CellAddress, CellValue], unsupported: CoverageAccumulator
+        self, contents: WorkbookContents, values: Mapping[CellAddress, EngineValue], unsupported: CoverageAccumulator
     ) -> None:
         for cell in contents.formula_cells:
             if cell.address not in values:
                 unsupported.add(cell.address, UnsupportedReason.CALCULATION_FAILED)
 
-    def _mark_dependents_of_unsupported(
-        self, contents: WorkbookContents, graph: DependencyGraph, unsupported: CoverageAccumulator
-    ) -> None:
-        anchor_by_address = {address: cell.address for cell in contents.formula_cells for address in cell.covered_addresses()}
-        sources = {address for cell in contents.formula_cells if cell.address in unsupported.reasons for address in cell.covered_addresses()}
-        for dependent in graph.dependents_of(sources):
-            anchor = anchor_by_address.get(dependent)
-            if anchor is not None and anchor not in unsupported.reasons:
-                unsupported.add(anchor, UnsupportedReason.DEPENDS_ON_UNSUPPORTED_CELL)
+    def _mark_dependents(self, checked: list[CheckedMember], graph: DependencyGraph) -> None:
+        root = checked[0]
+        anchor_by_cell = {
+            WorkbookCell(root.member.staged_name, address): cell.address
+            for cell in root.contents.formula_cells
+            for address in cell.covered_addresses()
+        }
+        dependents_of_root = graph.dependents_of(root.unsupported_cells())
+        for upstream in checked[1:]:
+            for dependent in graph.dependents_of(upstream.unsupported_cells()):
+                anchor = anchor_by_cell.get(dependent)
+                if anchor is not None:
+                    root.unsupported.add(anchor, UnsupportedReason.DEPENDS_ON_UNSUPPORTED_LINKED_CELL, {upstream.member.path.name})
+        for dependent in dependents_of_root:
+            anchor = anchor_by_cell.get(dependent)
+            if anchor is not None and UnsupportedReason.DEPENDS_ON_UNSUPPORTED_LINKED_CELL not in root.unsupported.reasons.get(anchor, set()):
+                if anchor not in root.unsupported.reasons:
+                    root.unsupported.add(anchor, UnsupportedReason.DEPENDS_ON_UNSUPPORTED_CELL)
+
+    def _reliable_formula_values(self, root: CheckedMember, values: Mapping[CellAddress, EngineValue]) -> dict[CellAddress, CellValue]:
+        return {
+            address: as_formula_result(values[address])
+            for cell in root.contents.formula_cells
+            if cell.address not in root.unsupported.reasons
+            for address in cell.covered_addresses()
+            if address in values
+        }
+
+    def _reliable_linked_values(self, checked: list[CheckedMember], calculation: CalculationOutcome) -> dict[str, dict[CellAddress, CellValue]]:
+        """Values of linked cells to store in the root's link parts; unreliable or empty cells are left alone."""
+        sources = set().union(*(item.unsupported_cells() for item in checked))
+        unreliable = sources | calculation.dependency_graph.dependents_of(sources)
+        staged_by_path = {item.member.path: item.member.staged_name for item in checked}
+        root = checked[0]
+        package = WorkbookPackage.from_bytes(root.member.path.read_bytes())
+        link_parts = {link.number: link.part_path for link in package.external_links}
+        linked: dict[str, dict[CellAddress, CellValue]] = {}
+        for link in root.member.links:
+            if link.resolved_path is None or link.number not in link_parts:
+                continue
+            staged = staged_by_path[link.resolved_path]
+            linked[link_parts[link.number]] = {
+                cell.address: value
+                for cell, value in calculation.values.items()
+                if cell.workbook == staged and cell not in unreliable and not isinstance(value, EmptyCell)
+            }
+        return linked
 
     def _mark_cells_not_written(
         self,
@@ -940,12 +1501,19 @@ def build_report(
     output_path: Path,
     contents: WorkbookContents,
     written: frozenset[CellAddress],
+    values: Mapping[CellAddress, CellValue],
     unsupported: CoverageAccumulator,
+    linked_workbooks: tuple[LinkedWorkbook, ...],
 ) -> RecalculationReport:
     cells_by_address = {cell.address: cell for cell in contents.formula_cells}
     unsupported_formulas = tuple(
         UnsupportedFormula(cells_by_address[address], frozenset(reasons), frozenset(unsupported.offending_names.get(address, set())))
         for address, reasons in sorted(unsupported.reasons.items())
+    )
+    error_results = tuple(
+        ErrorResult(cell, value)
+        for cell in contents.formula_cells
+        if cell.address in written and isinstance(value := values.get(cell.address), ErrorValue)
     )
     return RecalculationReport(
         input_path=str(input_path),
@@ -954,6 +1522,8 @@ def build_report(
         formula_count=len(contents.formula_cells),
         written_cell_count=len(written),
         unsupported_formulas=unsupported_formulas,
+        error_results=error_results,
+        linked_workbooks=linked_workbooks,
         functions_used=count_functions_used(contents.formula_cells),
     )
 
@@ -978,13 +1548,26 @@ def save_atomically(path: Path, content: bytes) -> None:
         raise
 
 
-def build_default_recalculator() -> WorkbookRecalculator:
+DEFAULT_MAXIMUM_LINKED_WORKBOOKS = 50
+
+
+def build_default_recalculator(
+    search_folders: tuple[Path, ...] = (), maximum_linked_workbooks: int = DEFAULT_MAXIMUM_LINKED_WORKBOOKS
+) -> WorkbookRecalculator:
     return WorkbookRecalculator(
         reader=OpenpyxlWorkbookReader(),
         checker=FormulaCoverageChecker(VerifiedFunctionCatalog(VERIFIED_FUNCTIONS)),
         calculator=FormulasEngineCalculator(),
+        discoverer=WorkbookChainDiscoverer(LinkedWorkbookLocator(search_folders), maximum_linked_workbooks),
         writer=CachedValueWriter(),
+        log_writer=CalculationLogWriter(),
     )
+
+
+def save_linked_workbooks(recalculator: WorkbookRecalculator, input_path: Path) -> list[RecalculationReport]:
+    """Write each linked workbook in place, ends of the chain first (each is calculated with its own chain)."""
+    chain = recalculator.discover_chain(input_path)
+    return [recalculator.recalculate(path, path) for path in chain.upstream_paths_ends_first]
 
 
 # ---------------------------------------------------------------------------
@@ -996,23 +1579,31 @@ def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Calculate every formula in a workbook and store the results as cached values.")
     parser.add_argument("input", type=Path, help="workbook to read (.xlsx or .xlsm)")
     parser.add_argument("output", type=Path, help="where to write the calculated workbook (may equal input)")
-    parser.add_argument("--report", type=Path, help="also write the coverage report to this JSON file")
+    parser.add_argument("--report", type=Path, help="also write the report to this JSON file")
+    parser.add_argument("--search-folder", type=Path, action="append", default=[], help="folder to look in for linked workbooks by file name (repeatable)")
+    parser.add_argument("--save-linked-workbooks", action="store_true", help="also write each linked workbook in place, ends of the chain first")
+    parser.add_argument("--maximum-linked-workbooks", type=int, default=DEFAULT_MAXIMUM_LINKED_WORKBOOKS)
     return parser.parse_args(arguments)
 
 
 def print_summary(report: RecalculationReport) -> None:
-    print(f"{report.status.value}: wrote {report.written_cell_count} cached values for {report.formula_count} formulas")
+    print(f"{report.status.value}: wrote {report.written_cell_count} cached values for {report.formula_count} formulas in {report.output_path}")
+    for link in report.linked_workbooks:
+        print(f"  linked workbook [{link.number}] {link.target}: {'found' if link.problem is None else link.problem}")
     for item in report.unsupported_formulas[:20]:
-        reasons = "; ".join(sorted(reason.value for reason in item.reasons))
         names = f" [{', '.join(sorted(item.offending_names))}]" if item.offending_names else ""
-        print(f"  left untouched {item.cell.address}: {reasons}{names}")
+        print(f"  left untouched {item.cell.address}: {item.reasons_text()}{names}")
     if len(report.unsupported_formulas) > 20:
-        print(f"  ... and {len(report.unsupported_formulas) - 20} more (see the report file)")
+        print(f"  ... and {len(report.unsupported_formulas) - 20} more (see the {CALCULATION_LOG_SHEET_NAME} sheet or the report file)")
 
 
 def main(arguments: list[str]) -> int:
     options = parse_arguments(arguments)
-    report = build_default_recalculator().recalculate(options.input, options.output)
+    recalculator = build_default_recalculator(tuple(options.search_folder), options.maximum_linked_workbooks)
+    if options.save_linked_workbooks:
+        for linked_report in save_linked_workbooks(recalculator, options.input):
+            print_summary(linked_report)
+    report = recalculator.recalculate(options.input, options.output)
     if options.report:
         options.report.write_text(json.dumps(report.to_json(), indent=2), encoding="utf-8")
     print_summary(report)

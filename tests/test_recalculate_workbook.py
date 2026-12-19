@@ -208,7 +208,7 @@ def test_text_with_markup_characters_and_control_characters_is_escaped() -> None
 
 
 def test_existing_cached_value_is_replaced_and_attributes_are_kept() -> None:
-    editor = subject.SheetValueEditor({"B2": 42.0})
+    editor = subject.sheet_value_editor({"B2": 42.0})
 
     edited, written = editor.edit('<x:c r="B2" s="7" t="str"><x:f>A1*2</x:f><x:v>stale</x:v></x:c><x:c r="B3"/>')
 
@@ -277,9 +277,11 @@ def test_only_the_changed_sheet_and_workbook_parts_differ_and_formulas_are_ident
     output, _ = recalculate(path)
     before, after = archive_entries(path), archive_entries(output)
 
-    assert list(before) == list(after)
+    assert list(after)[: len(before)] == list(before)
     changed = {name for name in before if before[name] != after[name]}
-    assert changed == {"xl/worksheets/sheet1.xml", "xl/workbook.xml"}
+    log_parts = {"[Content_Types].xml", "xl/_rels/workbook.xml.rels"}
+    assert changed == {"xl/worksheets/sheet1.xml", "xl/workbook.xml"} | log_parts
+    assert list(after)[len(before):] == ["xl/worksheets/sheet3.xml"]
     formula_elements = re.compile(r"<f[\s>].*?</f>|<f[^>]*/>", re.DOTALL)
     assert formula_elements.findall(sheet_xml(path)) == formula_elements.findall(sheet_xml(output))
 
@@ -356,11 +358,13 @@ def test_formula_text_analysis_finds_links_tables_and_functions() -> None:
     table = subject.analyze_formula_text("=SUM(Sales[Amount])")
     plain = subject.analyze_formula_text('=_xlfn.XLOOKUP(A1,"SUM(1)",B$1:B9)+\'My Sheet\'!$C$3+TRUE')
 
-    assert linked.refers_to_external_workbook
-    assert table.uses_excel_table_reference and not table.refers_to_external_workbook
+    assert linked.linked_workbook_numbers == frozenset({1})
+    assert linked.refers_to_unnumbered_workbook
+    assert not linked.uses_excel_table_reference
+    assert table.uses_excel_table_reference and not table.linked_workbook_numbers
     assert plain.function_names == frozenset({"XLOOKUP"})
     assert plain.names_used == frozenset()
-    assert not plain.uses_excel_table_reference and not plain.refers_to_external_workbook
+    assert not plain.uses_excel_table_reference and not plain.linked_workbook_numbers
 
 
 def test_column_and_mixed_references_are_not_mistaken_for_names() -> None:
@@ -412,3 +416,218 @@ def test_output_opens_with_openpyxl_and_keeps_formulas(tmp_path: Path) -> None:
     assert formulas_of(output)["Sheet!A2"] == "=ROUND(A1/3,2)"
     assert cached_values(output, "Sheet")["A2"] == 3.33
     load_workbook(BytesIO(output.read_bytes()))  # the archive is valid
+
+
+# ---------------------------------------------------------------- linked workbooks
+
+EXTERNAL_LINK_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml"
+RELATIONSHIP_TYPES = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+
+def external_link_part(sheet_names: list[str], cached_cells: dict[str, dict[str, str]]) -> str:
+    """An externalLink part as Excel writes it: sheet names plus the cached copy of linked cells."""
+    names = "".join(f'<sheetName val="{name}"/>' for name in sheet_names)
+    data = ""
+    for index, name in enumerate(sheet_names):
+        cells = "".join(f'<cell r="{coordinate}"><v>{value}</v></cell>' for coordinate, value in cached_cells.get(name, {}).items())
+        rows = f'<row r="1">{cells}</row>' if cells else ""
+        data += f'<sheetData sheetId="{index}">{rows}</sheetData>'
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        f'xmlns:r="{RELATIONSHIP_TYPES}"><externalBook r:id="rId1"><sheetNames>{names}</sheetNames>'
+        f"<sheetDataSet>{data}</sheetDataSet></externalBook></externalLink>"
+    )
+
+
+def add_external_link(path: Path, target: str, sheet_names: list[str], cached_cells: dict[str, dict[str, str]] | None = None) -> None:
+    """Attach link [1] to a workbook saved by openpyxl, with every part Excel would write."""
+    link_relationships = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f'<Relationship Id="rId1" Type="{RELATIONSHIP_TYPES}/externalLinkPath" Target="{target}" TargetMode="External"/>'
+        "</Relationships>"
+    )
+
+    def edit(name: str, text: str) -> str:
+        if name == "xl/workbook.xml":
+            return re.sub(r"(</(?:\w+:)?sheets>)", r'\1<externalReferences><externalReference r:id="rIdLink1"/></externalReferences>', text, count=1)
+        if name == "xl/_rels/workbook.xml.rels":
+            entry = f'<Relationship Id="rIdLink1" Type="{RELATIONSHIP_TYPES}/externalLink" Target="externalLinks/externalLink1.xml"/>'
+            return text.replace("</Relationships>", entry + "</Relationships>")
+        if name == "[Content_Types].xml":
+            entry = f'<Override PartName="/xl/externalLinks/externalLink1.xml" ContentType="{EXTERNAL_LINK_CONTENT_TYPE}"/>'
+            return text.replace("</Types>", entry + "</Types>")
+        return text
+
+    with zipfile.ZipFile(path) as source:
+        entries = {name: source.read(name) for name in source.namelist()}
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as target_archive:
+        for name, content in entries.items():
+            target_archive.writestr(name, edit(name, content.decode("utf-8")) if name.endswith((".xml", ".rels")) else content)
+        target_archive.writestr("xl/externalLinks/externalLink1.xml", external_link_part(sheet_names, cached_cells or {}))
+        target_archive.writestr("xl/externalLinks/_rels/externalLink1.xml.rels", link_relationships)
+
+
+def single_sheet(name: str, cells: dict[str, str | int]) -> WorkbookBuilder:
+    def fill(workbook: Workbook) -> None:
+        sheet = workbook.active
+        assert sheet is not None
+        sheet.title = name
+        for coordinate, value in cells.items():
+            sheet[coordinate] = value
+
+    return fill
+
+
+def build_three_workbook_chain(folder: Path, upstream_formula: str = "=A1*2") -> Path:
+    """upstream.xlsx -> middle.xlsx -> root.xlsx, each link holding a stale cached value."""
+    build_workbook(folder, single_sheet("Data", {"A1": 10, "A2": upstream_formula}), "upstream.xlsx")
+    middle = build_workbook(folder, single_sheet("Middle", {"B1": "=[1]Data!A2+1"}), "middle.xlsx")
+    add_external_link(middle, "upstream.xlsx", ["Data"], {"Data": {"A2": "999"}})
+    root = build_workbook(folder, single_sheet("Front", {"C1": "=[1]Middle!B1*10", "C2": "=C1+1"}), "root.xlsx")
+    add_external_link(root, "middle.xlsx", ["Middle"], {"Middle": {"B1": "999"}})
+    return root
+
+
+def test_a_chain_of_linked_workbooks_is_calculated_from_its_far_end_back_to_the_root(tmp_path: Path) -> None:
+    root = build_three_workbook_chain(tmp_path)
+
+    output, report = recalculate(root)
+
+    assert cached_values(output, "Front") == {"C1": 210, "C2": 211}
+    assert report.status is subject.RecalculationStatus.COMPLETE
+    assert [link.problem for link in report.linked_workbooks] == [None]
+
+
+def test_the_stored_copy_of_linked_values_is_refreshed(tmp_path: Path) -> None:
+    output, _ = recalculate(build_three_workbook_chain(tmp_path))
+
+    with zipfile.ZipFile(output) as archive:
+        link_part = archive.read("xl/externalLinks/externalLink1.xml").decode("utf-8")
+    assert '<cell r="B1"><v>21</v></cell>' in link_part
+
+
+def test_linked_workbooks_are_only_read(tmp_path: Path) -> None:
+    root = build_three_workbook_chain(tmp_path)
+    before = {path.name: path.read_bytes() for path in tmp_path.glob("*.xlsx")}
+
+    recalculate(root)
+
+    assert {name: (tmp_path / name).read_bytes() for name in before} == before
+
+
+def test_a_link_that_cannot_be_found_leaves_only_its_formulas_untouched(tmp_path: Path) -> None:
+    root = build_workbook(tmp_path, single_sheet("Front", {"A1": 5, "B1": "=[1]Gone!A1", "B2": "=A1*2"}), "root.xlsx")
+    add_external_link(root, "nowhere.xlsx", ["Gone"], {"Gone": {"A1": "7"}})
+
+    output, report = recalculate(root)
+
+    assert cached_values(output, "Front") == {"A1": 5, "B2": 10}
+    assert unsupported_reasons(report)["B1"] == {subject.UnsupportedReason.EXTERNAL_WORKBOOK_REFERENCE}
+    assert report.linked_workbooks[0].problem == "file not found"
+
+
+def test_an_unverified_function_upstream_keeps_dependent_root_cells_untouched(tmp_path: Path) -> None:
+    root = build_three_workbook_chain(tmp_path, upstream_formula="=OFFSET(A1,0,0)*2")
+
+    output, report = recalculate(root)
+
+    assert "C1" not in cached_values(output, "Front")
+    assert subject.UnsupportedReason.DEPENDS_ON_UNSUPPORTED_LINKED_CELL in unsupported_reasons(report)["C1"]
+    assert subject.UnsupportedReason.DEPENDS_ON_UNSUPPORTED_LINKED_CELL in unsupported_reasons(report)["C2"]
+    assert any("upstream.xlsx" in item.offending_names for item in report.unsupported_formulas)
+
+
+def test_a_windows_location_is_found_by_file_name_next_to_the_linking_workbook(tmp_path: Path) -> None:
+    build_workbook(tmp_path, single_sheet("Data", {"A1": 4}), "source.xlsx")
+    root = build_workbook(tmp_path, single_sheet("Front", {"B1": "=[1]Data!A1*3"}), "root.xlsx")
+    add_external_link(root, "file:///C:\\Users\\someone\\Reports%20Folder\\source.xlsx", ["Data"])
+
+    output, _ = recalculate(root)
+
+    assert cached_values(output, "Front") == {"B1": 12}
+
+
+def test_a_search_folder_finds_a_workbook_that_moved(tmp_path: Path) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    build_workbook(elsewhere, single_sheet("Data", {"A1": 4}), "source.xlsx")
+    root = build_workbook(tmp_path, single_sheet("Front", {"B1": "=[1]Data!A1*3"}), "root.xlsx")
+    add_external_link(root, "../old/source.xlsx", ["Data"])
+
+    output = tmp_path / "output.xlsx"
+    subject.build_default_recalculator(search_folders=(elsewhere,)).recalculate(root, output)
+
+    assert cached_values(output, "Front") == {"B1": 12}
+
+
+def test_workbooks_that_link_to_each_other_are_each_visited_once(tmp_path: Path) -> None:
+    first = build_workbook(tmp_path, single_sheet("One", {"A1": 1, "B1": "=A1+1"}), "first.xlsx")
+    second = build_workbook(tmp_path, single_sheet("Two", {"A1": "=[1]One!A1*5"}), "second.xlsx")
+    add_external_link(first, "second.xlsx", ["Two"])
+    add_external_link(second, "first.xlsx", ["One"])
+
+    chain = subject.build_default_recalculator().discover_chain(first)
+    output, _ = recalculate(first)
+
+    assert [member.path.name for member in chain.members] == ["first.xlsx", "second.xlsx"]
+    assert cached_values(output, "One")["B1"] == 2
+
+
+def test_saving_linked_workbooks_writes_the_far_end_first(tmp_path: Path) -> None:
+    root = build_three_workbook_chain(tmp_path)
+
+    reports = subject.save_linked_workbooks(subject.build_default_recalculator(), root)
+
+    assert [Path(report.output_path).name for report in reports] == ["upstream.xlsx", "middle.xlsx"]
+    assert cached_values(tmp_path / "upstream.xlsx", "Data")["A2"] == 20
+    assert cached_values(tmp_path / "middle.xlsx", "Middle")["B1"] == 21
+
+
+# ---------------------------------------------------------------- calculation log sheet
+
+
+def workbook_sheet_entries(path: Path) -> list[str]:
+    with zipfile.ZipFile(path) as archive:
+        return re.findall(r"<sheet\s[^>]*/>", archive.read("xl/workbook.xml").decode("utf-8"))
+
+
+def log_rows(path: Path) -> list[tuple[object, ...]]:
+    loaded = load_workbook(path)
+    try:
+        return [tuple(cell for cell in row if cell is not None) for row in loaded[subject.CALCULATION_LOG_SHEET_NAME].iter_rows(values_only=True)]
+    finally:
+        loaded.close()
+
+
+def test_the_log_is_a_hidden_last_sheet_that_explains_every_untouched_formula(tmp_path: Path) -> None:
+    path = build_workbook(tmp_path, single_sheet("Front", {"A1": 2, "B1": "=OFFSET(A1,0,0)", "B2": "=1/0", "B3": "=A1*2"}))
+
+    output, _ = recalculate(path)
+
+    entries = workbook_sheet_entries(output)
+    assert f'name="{subject.CALCULATION_LOG_SHEET_NAME}"' in entries[-1] and 'state="hidden"' in entries[-1]
+    rows = log_rows(output)
+    assert ("Status", "partial") in rows
+    assert ("Front", "B1", "=OFFSET(A1,0,0)", "left untouched", subject.UnsupportedReason.UNVERIFIED_FUNCTION.value, "OFFSET") in rows
+    assert ("Front", "B2", "=1/0", "calculated to an error", "#DIV/0!") in rows
+    assert not any("B3" in row for row in rows)
+
+
+def test_running_again_replaces_the_log_instead_of_adding_another(tmp_path: Path) -> None:
+    path = build_workbook(tmp_path, single_sheet("Front", {"A1": 2, "B1": "=A1*2"}))
+    first_output, _ = recalculate(path)
+    second_output = tmp_path / "second.xlsx"
+
+    subject.build_default_recalculator().recalculate(first_output, second_output)
+
+    names = [entry for entry in workbook_sheet_entries(second_output) if subject.CALCULATION_LOG_SHEET_NAME in entry]
+    assert len(names) == 1
+    assert ("Status", "complete") in log_rows(second_output)
+
+
+def test_the_log_lists_linked_workbooks_by_number(tmp_path: Path) -> None:
+    output, _ = recalculate(build_three_workbook_chain(tmp_path))
+
+    assert ("[1]", "middle.xlsx", "found") in log_rows(output)

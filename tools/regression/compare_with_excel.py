@@ -27,6 +27,7 @@ import sys
 import tempfile
 import zipfile
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -155,7 +156,9 @@ def compare_one(path: Path, function_cells: Counter[str], blamed: Counter[str], 
             subject.OpenpyxlWorkbookReader(),
             subject.FormulaCoverageChecker(TrustEveryFunction()),
             calculator,
+            subject.WorkbookChainDiscoverer(subject.LinkedWorkbookLocator(), 1),
             subject.CachedValueWriter(),
+            subject.CalculationLogWriter(),
         )
         output = Path(folder) / f"calculated-{path.name}"
         recalculator.recalculate(stripped, output)
@@ -177,7 +180,9 @@ def compare_one(path: Path, function_cells: Counter[str], blamed: Counter[str], 
             comparison.matched += 1
         else:
             mismatched.add(address)
-    inherited = calculator.graph.dependents_of(mismatched) if calculator.graph else frozenset()
+    book = "workbook-1.xlsx"
+    inherited_cells = calculator.graph.dependents_of(subject.WorkbookCell(book, address) for address in mismatched) if calculator.graph else frozenset()
+    inherited = {cell.address for cell in inherited_cells if cell.workbook == book}
     for address in sorted(mismatched - inherited):
         functions = subject.analyze_formula_text(formulas.get(address, "")).function_names
         blamed.update(functions)
@@ -195,8 +200,8 @@ class RecordingCalculator:
     def __init__(self) -> None:
         self.graph: subject.DependencyGraph | None = None
 
-    def calculate(self, workbook_path: Path, sheet_names: object) -> subject.CalculationOutcome:
-        outcome = subject.FormulasEngineCalculator().calculate(workbook_path, list(sheet_names))  # type: ignore[call-overload]
+    def calculate(self, root_path: Path, sheet_names_by_workbook: Mapping[str, tuple[str, ...]]) -> subject.CalculationOutcome:
+        outcome = subject.FormulasEngineCalculator().calculate(root_path, sheet_names_by_workbook)
         self.graph = outcome.dependency_graph
         return outcome
 
