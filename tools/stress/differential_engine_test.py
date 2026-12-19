@@ -1,7 +1,7 @@
-"""Check that the engine corrections change speed, not answers, for lookups.
+"""Check that the engine corrections change speed, not answers, for lookups and criteria functions.
 
-Builds random workbooks full of INDEX, MATCH, VLOOKUP, HLOOKUP, LOOKUP, XLOOKUP and
-XMATCH formulas, calculates each with the engine as shipped and with the corrections
+Builds random workbooks full of INDEX, MATCH, VLOOKUP, HLOOKUP, LOOKUP, XLOOKUP,
+XMATCH, SUMIF(S), COUNTIF(S), AVERAGEIF(S), MAXIFS and MINIFS formulas, calculates each with the engine as shipped and with the corrections
 in recalculate_workbook.py, and reports every cell whose value differs.
 
     python tools/stress/differential_engine_test.py WORK_FOLDER [--workbooks 40] [--seed 1]
@@ -23,6 +23,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import recalculate_workbook as subject  # noqa: E402
 
 LOOKUP_VALUES: tuple[str | int | float | bool, ...] = ("apple", "Apple", "APPLE", "banana", "b*", "?pple", "~*", "cherry", 1, 2, 2.5, 3, 10, 0, True, False, "", "1")
+CONDITIONS: tuple[str, ...] = (
+    '"apple"', '"APPLE"', '"a*"', '"?pple"', '"~*"', '"*"', '">2"', '">=2.5"', '"<10"', '"<>apple"', '"<>"', '"="', '""',
+    '"1"', '">b"', '"<=banana"', "TRUE", "FALSE", "2", "2.5", '"#N/A"', '"=#DIV/0!"', "Data!$A$1", '"*an*"', '"<>*a*"',
+)
 RANGE_VALUES: tuple[str | int | float | bool | None, ...] = ("apple", "Apple", "banana", "Banana", "cherry", "date", "*", 1, 2, 2.5, 3, 7, 10, -1, True, False, None, "=1/0", "=NA()", "1")
 
 
@@ -67,8 +71,32 @@ def random_formula(generator: random.Random, rows: int) -> str:
         f"=XMATCH({literal},Data!$A$1:$A${rows},{generator.choice([0, -1, 1, 2])})",
         f"=IFERROR(INDEX({column},MATCH({literal},Data!$A$1:$A${rows},0)),\"missing\")",
         f"=INDEX(Data!$B$1:$B${rows},MATCH({literal},Data!$A$1:$A${rows},0))&\"|\"&VLOOKUP({literal},{table},2,FALSE)",
+        *criteria_formulas(generator, rows),
     ]
     return generator.choice(choices)
+
+
+def criteria_formulas(generator: random.Random, rows: int) -> list[str]:
+    def criteria_range() -> str:
+        column = generator.choice("ABCD")
+        return f"Data!${column}$1:${column}${rows}"
+
+    def condition() -> str:
+        return generator.choice(CONDITIONS)
+
+    sum_range = f"Data!$D$1:$D${rows}"
+    return [
+        f"=SUMIF({criteria_range()},{condition()})",
+        f"=SUMIF({criteria_range()},{condition()},{sum_range})",
+        f"=COUNTIF({criteria_range()},{condition()})",
+        f"=AVERAGEIF({criteria_range()},{condition()},{sum_range})",
+        f"=SUMIFS({sum_range},{criteria_range()},{condition()},{criteria_range()},{condition()})",
+        f"=COUNTIFS({criteria_range()},{condition()},{criteria_range()},{condition()})",
+        f"=AVERAGEIFS({sum_range},{criteria_range()},{condition()})",
+        f"=MAXIFS({sum_range},{criteria_range()},{condition()})",
+        f"=MINIFS({sum_range},{criteria_range()},{condition()},{criteria_range()},{condition()})",
+        f"=SUMIFS({sum_range},{criteria_range()},Data!A1:A3)",
+    ]
 
 
 def values_with(workbook: Path, corrections: AbstractContextManager[None]) -> Mapping[str, str]:

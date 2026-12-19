@@ -1236,13 +1236,18 @@ def _engine_corrections() -> Iterator[None]:
 
     import formulas.functions.look as engine_lookup  # type: ignore[import-untyped]
 
+    import formulas.functions as engine_functions
+    import formulas.functions.stat as engine_statistics  # type: ignore[import-untyped]
+
     lookup_preparation = PreparedLookupRanges(engine_lookup)
+    criteria_preparation = PreparedCriteriaRanges(engine_functions)
     replacements = (
         (engine_operators.OPERATORS, "^", wrap_ufunc(engine_math.xpower)),
         (engine_math.FUNCTIONS, "FACT", wrap_ufunc(factorial)),
         (engine_lookup.FUNCTIONS, "INDEX", single_cell_index_registration(engine_lookup)),
         *lookup_preparation.registrations(),
         (vars(engine_lookup), "args_parser_match_array", lookup_preparation.match_arguments),
+        *criteria_preparation.registrations((engine_math.FUNCTIONS, engine_statistics.FUNCTIONS)),
     )
     originals = [(table, key, table[key]) for table, key, _ in replacements]
     for table, key, replacement in replacements:
@@ -1369,6 +1374,109 @@ class PreparedLookupRanges:
         if text.any():
             prepared[text] = lower(prepared[text].astype(str))  # type: ignore[operator]
         return types, prepared, raw
+
+
+CRITERIA_FUNCTIONS = ("SUMIF", "SUMIFS", "AVERAGEIF", "AVERAGEIFS", "COUNTIF", "COUNTIFS", "MAXIFS", "_XLFN.MAXIFS", "MINIFS", "_XLFN.MINIFS")
+
+
+class PreparedCriteriaRanges:
+    """Prepares each criteria range of SUMIFS and its relatives once per calculation.
+
+    On every call the engine replaces the empty cells of each criteria range and
+    then tests the condition against every cell, one Python call per cell. The
+    test of one cell depends only on that cell's value and type, so a range is
+    encoded once as its distinct values plus a code per cell. The engine's own
+    condition test then runs on the distinct values, and the codes spread the
+    answers back over the cells. Views are identified as in PreparedLookupRanges.
+    """
+
+    def __init__(self, engine_functions: object) -> None:
+        self._engine = engine_functions
+        self._original_condition_test = vars(engine_functions)["__xfilter"]
+        self._prepared: dict[tuple[object, ...], tuple[object, dict[str, object]]] = {}
+
+    def registrations(self, function_tables: Iterable[dict[str, object]]) -> tuple[tuple[dict[str, object], str, object], ...]:
+        """Each criteria function registered as the engine registers it, with the prepared filters."""
+        import functools
+        import inspect
+
+        from formulas.functions import wrap_func
+
+        replacements: dict[object, Callable[..., object]] = {
+            getattr(self._engine, "xfilter"): self.single_filter,
+            getattr(self._engine, "xfilters"): self.multiple_filters,
+        }
+        found: list[tuple[dict[str, object], str, object]] = []
+        for table in function_tables:
+            for name in CRITERIA_FUNCTIONS:
+                registered = inspect.unwrap(cast(Callable[..., object], table[name])) if name in table else None
+                if isinstance(registered, functools.partial) and registered.func in replacements:
+                    replacement = functools.partial(replacements[registered.func], *registered.args, **registered.keywords)
+                    found.append((table, name, wrap_func(replacement)))
+        return (*found, (vars(self._engine), "__xfilter", self.condition_test))
+
+    def single_filter(self, accumulator: object, test_range: object, condition: object, operating_range: object = None) -> object:
+        """The engine's xfilter with the criteria range prepared once."""
+        operating_range = test_range if operating_range is None else operating_range
+        filtered = getattr(self._engine, "_xfilter")(accumulator, operating_range, [self._criteria(test_range)], condition)
+        return filtered.view(getattr(self._engine, "Array"))
+
+    def multiple_filters(self, accumulator: object, operating_range: object, test_range: object, condition: object, *pairs: object) -> object:
+        """The engine's xfilters with every criteria range prepared once."""
+        if len(pairs) % 2:
+            raise ValueError("Additional arguments must be supplied in (test_range, condition) pairs.")
+        operating_range = test_range if operating_range is None else operating_range
+        criteria = [self._criteria(each) for each in (test_range, *pairs[0::2])]
+        filtered = getattr(self._engine, "_xfilter")(accumulator, operating_range, criteria, condition, *pairs[1::2])
+        return filtered.view(getattr(self._engine, "Array"))
+
+    def condition_test(self, test_range: dict[str, object], condition: object) -> object:
+        """The engine's test on the distinct values, spread back over the cells."""
+        distinct, codes = test_range.get("distinct"), test_range.get("codes")
+        if distinct is None or codes is None:
+            return self._original_condition_test(test_range, condition)
+        passed = self._original_condition_test(distinct, condition)
+        return passed[codes]
+
+    def _criteria(self, test_range: object) -> dict[str, object]:
+        identity = array_view_identity(test_range)
+        if identity is None:
+            return self._encoded(test_range)
+        owner, key = identity
+        found = self._prepared.get(key)
+        if found is None or found[0] is not owner:
+            found = (owner, self._encoded(test_range))
+            self._prepared[key] = found
+        return found[1]
+
+    def _encoded(self, test_range: object) -> dict[str, object]:
+        raw = getattr(self._engine, "replace_empty")(test_range, "")
+        encoding = distinct_value_encoding(raw)
+        if encoding is None:
+            return {"raw": raw}
+        distinct, codes = encoding
+        return {"raw": raw, "distinct": {"raw": distinct}, "codes": codes}
+
+
+def distinct_value_encoding(
+    values: object,
+) -> tuple[numpy.typing.NDArray[numpy.object_], numpy.typing.NDArray[numpy.intp]] | None:
+    """The distinct values (a value of another type counts as different) and, per cell, its position among them."""
+    import numpy
+
+    if not isinstance(values, numpy.ndarray):
+        return None
+    positions: dict[tuple[type, object], int] = {}
+    codes = numpy.empty(values.shape, dtype=numpy.intp)
+    try:
+        for index, value in numpy.ndenumerate(values):
+            codes[index] = positions.setdefault((type(value), value), len(positions))
+    except TypeError:  # a value that cannot be compared for equality this way
+        return None
+    distinct = numpy.empty(len(positions), dtype=object)
+    for (_, value), position in positions.items():
+        distinct[position] = value
+    return distinct, codes
 
 
 def array_view_identity(value: object) -> tuple[object, tuple[object, ...]] | None:
