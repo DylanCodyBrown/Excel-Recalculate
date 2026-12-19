@@ -256,6 +256,10 @@ class NotEnoughMemory(WorkbookNotCalculable):
     """The engine needed more memory than the process may use."""
 
 
+class WorkbookTooLarge(NotEnoughMemory):
+    """The workbooks unpack to more than the size limit, so they are not calculated at all."""
+
+
 def coordinates_in_range(cell_range: str) -> tuple[str, ...]:
     first_column, first_row, last_column, last_row = range_boundaries(cell_range.replace("$", ""))
     if first_column is None or first_row is None or last_column is None or last_row is None:
@@ -2156,6 +2160,34 @@ class ReliableResults:
     linked_values_by_link_part: dict[str, dict[CellAddress, CellValue]]
 
 
+# Measured by tools/stress/stress_test.py under a 4,096 megabyte limit: workbooks that
+# unpacked to 157 megabytes peaked at 3,150 megabytes; 261 megabytes ran out of memory.
+DEFAULT_MAXIMUM_UNPACKED_MEGABYTES = 200
+
+
+@dataclass(frozen=True)
+class SizeLimit:
+    """Refuses workbooks that unpack to more than the process can calculate, before reading them.
+
+    The unpacked size comes from the package's own index, so nothing is unpacked to measure it.
+    """
+
+    maximum_unpacked_megabytes: float = DEFAULT_MAXIMUM_UNPACKED_MEGABYTES
+
+    def check(self, workbook_paths: Iterable[Path]) -> None:
+        unpacked = sum(unpacked_megabytes(path) for path in workbook_paths)
+        if unpacked > self.maximum_unpacked_megabytes:
+            raise WorkbookTooLarge(
+                f"the workbooks unpack to {unpacked:,.0f} megabytes; the limit is {self.maximum_unpacked_megabytes:,.0f}"
+                " (--maximum-unpacked-megabytes; about 50 megabytes per 1,000 megabytes of memory)"
+            )
+
+
+def unpacked_megabytes(workbook_path: Path) -> float:
+    with zipfile.ZipFile(workbook_path) as archive:
+        return sum(entry.file_size for entry in archive.infolist()) / 1_000_000
+
+
 class WorkbookRecalculator:
     def __init__(
         self,
@@ -2165,7 +2197,9 @@ class WorkbookRecalculator:
         discoverer: WorkbookChainDiscoverer,
         writer: CachedValueWriter,
         log_writer: CalculationLogWriter,
+        size_limit: SizeLimit,
     ) -> None:
+        self._size_limit = size_limit
         self._reader = reader
         self._checker = checker
         self._calculator = calculator
@@ -2177,6 +2211,7 @@ class WorkbookRecalculator:
         return self._discoverer.discover(input_path)
 
     def recalculate(self, input_path: Path, output_path: Path) -> RecalculationReport:
+        self._size_limit.check((input_path,))
         chain = self._discoverer.discover(input_path)
         checked = [self._check(member) for member in chain.members]
         root = checked[0]
@@ -2195,6 +2230,11 @@ class WorkbookRecalculator:
 
     def _calculate_chain(self, chain: WorkbookChain, checked: list[CheckedMember], folder: Path) -> CalculationOutcome | None:
         """Calculate; if the engine cannot parse a formula, set those formulas aside and try once more."""
+        try:
+            self._size_limit.check(member.path for member in chain.members)
+        except WorkbookTooLarge as error:
+            self._give_up(checked[0], error)
+            return None
         preparations = {item.member.staged_name: EnginePreparation(repair_exponents=item.needs_exponent_repair()) for item in checked}
         try:
             return self._calculator.calculate(self._calculation_request(stage_chain(chain, folder, preparations), checked))
@@ -2391,7 +2431,9 @@ DEFAULT_MAXIMUM_LINKED_WORKBOOKS = 50
 
 
 def build_default_recalculator(
-    search_folders: tuple[Path, ...] = (), maximum_linked_workbooks: int = DEFAULT_MAXIMUM_LINKED_WORKBOOKS
+    search_folders: tuple[Path, ...] = (),
+    maximum_linked_workbooks: int = DEFAULT_MAXIMUM_LINKED_WORKBOOKS,
+    maximum_unpacked_megabytes: float = DEFAULT_MAXIMUM_UNPACKED_MEGABYTES,
 ) -> WorkbookRecalculator:
     return WorkbookRecalculator(
         reader=OpenpyxlWorkbookReader(),
@@ -2400,6 +2442,7 @@ def build_default_recalculator(
         discoverer=WorkbookChainDiscoverer(LinkedWorkbookLocator(search_folders), maximum_linked_workbooks),
         writer=CachedValueWriter(),
         log_writer=CalculationLogWriter(),
+        size_limit=SizeLimit(maximum_unpacked_megabytes),
     )
 
 
@@ -2422,6 +2465,10 @@ def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     parser.add_argument("--search-folder", type=Path, action="append", default=[], help="folder to look in for linked workbooks by file name (repeatable)")
     parser.add_argument("--save-linked-workbooks", action="store_true", help="also write each linked workbook in place, ends of the chain first")
     parser.add_argument("--maximum-linked-workbooks", type=int, default=DEFAULT_MAXIMUM_LINKED_WORKBOOKS)
+    parser.add_argument(
+        "--maximum-unpacked-megabytes", type=float, default=DEFAULT_MAXIMUM_UNPACKED_MEGABYTES,
+        help="refuse workbooks (with their linked workbooks) that unpack to more than this; the default suits 4,096 megabytes of memory",
+    )
     return parser.parse_args(arguments)
 
 
@@ -2455,7 +2502,7 @@ def main(arguments: list[str]) -> int:
 
 
 def recalculate_from_command_line(options: argparse.Namespace) -> int:
-    recalculator = build_default_recalculator(tuple(options.search_folder), options.maximum_linked_workbooks)
+    recalculator = build_default_recalculator(tuple(options.search_folder), options.maximum_linked_workbooks, options.maximum_unpacked_megabytes)
     if options.save_linked_workbooks:
         for linked_report in save_linked_workbooks(recalculator, options.input):
             print_summary(linked_report)

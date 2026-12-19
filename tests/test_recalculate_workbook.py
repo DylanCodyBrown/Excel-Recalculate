@@ -774,3 +774,26 @@ def test_running_out_of_memory_anywhere_else_exits_with_a_message_and_no_output(
     assert exit_code == subject.EXIT_CODE_NOT_ENOUGH_MEMORY
     assert "more memory" in capsys.readouterr().err
     assert not output.exists()
+
+
+def test_a_workbook_that_unpacks_past_the_size_limit_is_refused_before_reading(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    source = build_workbook(tmp_path, single_sheet("Sheet", {"A1": "=1+1"}))
+    output = tmp_path / "output.xlsx"
+    limit = subject.unpacked_megabytes(source) / 2
+
+    exit_code = subject.main([str(source), str(output), "--maximum-unpacked-megabytes", str(limit)])
+
+    assert exit_code == subject.EXIT_CODE_UNREADABLE_WORKBOOK
+    assert "the limit is" in capsys.readouterr().err
+    assert not output.exists()
+
+
+def test_linked_workbooks_that_together_pass_the_size_limit_leave_the_root_untouched(tmp_path: Path) -> None:
+    root = build_three_workbook_chain(tmp_path)
+    limit = subject.unpacked_megabytes(root) * 1.5
+    output = tmp_path / "output.xlsx"
+
+    report = subject.build_default_recalculator(maximum_unpacked_megabytes=limit).recalculate(root, output)
+
+    assert unsupported_reasons(report)["C1"] == {subject.UnsupportedReason.NOT_ENOUGH_MEMORY}
+    assert formulas_of(output)["Front!C1"] == "=[1]Middle!B1*10"

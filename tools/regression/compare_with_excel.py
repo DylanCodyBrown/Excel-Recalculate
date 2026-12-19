@@ -159,6 +159,7 @@ def compare_one(path: Path, function_cells: Counter[str], blamed: Counter[str], 
             subject.WorkbookChainDiscoverer(subject.LinkedWorkbookLocator(), 1),
             subject.CachedValueWriter(),
             subject.CalculationLogWriter(),
+            subject.SizeLimit(),
         )
         output = Path(folder) / f"calculated-{path.name}"
         recalculator.recalculate(stripped, output)
