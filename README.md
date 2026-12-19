@@ -148,6 +148,63 @@ The two ceilings, for a 4,096 megabyte instance:
 25 requests in a row in one process (as a Function App worker serves them) kept
 memory flat at about 150 megabytes (`tools/stress/repeated_requests_test.py`).
 
+## Power BI connected tables (`refresh_power_bi_tables.py`)
+
+A sister script refreshes Power BI *connected tables* (the Power BI add-in's
+Insert Table, or "Export with live connection") before the calculation, in the
+workbook and in every workbook it links to:
+
+```bash
+python refresh_power_bi_tables.py INPUT.xlsx OUTPUT.xlsx --tenant-id TENANT --client-id APP_REGISTRATION [--managed-identity-client-id ID]
+```
+
+1. It follows the links to the far end of the chain. Each linked workbook has its
+   tables refreshed, is calculated, and is **saved in place**, far end first.
+2. The root workbook is refreshed and calculated into `OUTPUT.xlsx`, so lookups and
+   sums on its front sheets read the fresh rows.
+
+How a table is refreshed: the connection Excel saved holds the table's query
+(Data Analysis Expressions) and the semantic model's identifier (after
+`sobe_wowvirtualserver-` in the connection string). The script runs the query
+through Power BI's Execute Queries endpoint and writes the rows into the table,
+matching columns by name (the table's columns are named as the query names its
+result columns). The table's range, its filter and its hidden `ExternalData_n`
+name are resized together.
+
+Left as it was, with the reason in the report:
+- the query fails, or Power BI cuts the result off (Microsoft's documented limits
+  per query: 100,000 rows or 1,000,000 values, 15 megabytes; 120 queries per minute
+  per user);
+- the query's columns no longer match the table's;
+- the result needs more rows and a cell below the table is in use. **Nothing else
+  on the sheet is moved**, unlike Excel, which inserts cells. A formula or chart
+  that names a fixed range of the table (`'Sales'!B4:B21`) therefore does not grow
+  with it: point such formulas at whole columns (`'Sales'!$B:$B`);
+- the table has a totals row or columns the query does not fill.
+
+Not refreshed, listed in the report for Excel to refresh when the file opens:
+connected PivotTables and CUBE formulas (they need queries in Multidimensional
+Expressions, which Execute Queries does not accept).
+
+**Setting up the sign-in** (Microsoft: *Replace service principal profiles with
+service principals*, the managed identity and federated credentials pattern). No
+secret is stored:
+1. Give the Function App a managed identity.
+2. Create an app registration and add a federated credential that trusts that
+   managed identity.
+3. In the Power BI admin portal, turn on *Dataset Execute Queries REST API* and
+   *Allow service principals to use Power BI APIs*.
+4. Give the app registration Read and Build permission on each semantic model (or
+   add it to the workspace).
+5. Models with row-level security or single sign-on cannot be queried this way
+   (Microsoft: Execute Queries limitations).
+
+Checked against an Excel-saved connected table (`ExcelDAX.xlsx` in Packt's
+*Microsoft Power BI Cookbook*, MIT license) with
+`tools/regression/check_power_bi_sample.py`: refreshes of the same size, larger
+and smaller change only the sheet, the table and the workbook part, and keep every
+part well formed. Not yet run against a live Power BI tenant.
+
 ## Running on Azure Functions (Flex Consumption)
 
 - Use the 4,096 megabyte instance size for workbooks near the ceilings above;
