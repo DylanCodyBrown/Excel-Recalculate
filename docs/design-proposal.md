@@ -303,3 +303,17 @@ NOW, TODAY, RAND) are excluded from the comparison and listed separately.
    25-megabyte workbook fits. The configured size and formula limits come from
    that measurement. If 25 megabytes does not fit, I'll report the numbers
    before changing anything.
+
+## Backlog
+
+1. **Calculate upstream workbooks first (requested 2026-12-19).** Detect linked
+   source workbooks from the external link parts, calculate them first (recursively,
+   with cycle detection), then calculate the downstream workbook with the source
+   values loaded. The `formulas` engine can load several workbooks into one model,
+   so this builds on it rather than on new code.
+2. Translate Excel table references to ordinary ranges for calculation only.
+3. Look-alike workbook generator (decision 1) and an independent check against a
+   copy saved by desktop Excel.
+4. Measure memory and time at 5, 15 and 25 megabytes on the Flex Consumption plan.
+5. File store adapters (local disk, Server Message Block) and the queue-triggered
+   Function App entry point around `WorkbookRecalculator`.

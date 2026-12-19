@@ -1,0 +1,4 @@
+-r requirements.txt
+mypy==2.5.0
+pytest==9.2.0
+types-openpyxl==3.1.5.20261216
