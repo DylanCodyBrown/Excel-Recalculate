@@ -88,10 +88,10 @@ A formula is left untouched (and listed in the report) when it:
 
 | Reason | Why |
 |---|---|
-| uses a function not on the verified list | 386 functions matched desktop Excel on 23,240 sample cells; others (LOOKUP, OFFSET, INDIRECT, TEXT, YEARFRAC, ...) gave wrong answers or have too little evidence |
+| uses a function not on the trusted list | 386 functions matched desktop Excel on 23,240 sample cells; 378 are trusted, after FACTDOUBLE and LCM failed stress tests and six base conversions (BIN2HEX, BIN2OCT, HEX2BIN, HEX2OCT, OCT2BIN, OCT2HEX) went wrong under numpy 2. Others (LOOKUP, OFFSET, INDIRECT, TEXT, YEARFRAC, ...) gave wrong answers or have too little evidence |
 | uses `--` | the engine returns TRUE where Excel returns 1, so `SUMPRODUCT(--(...))` comes out wrong. Write `(condition)*1` instead |
 | refers to a linked workbook that was not found, or to an untouched cell in one | no reliable input |
-| uses an Excel table reference (`Table1[Col]`) | the engine cannot parse it |
+| uses an Excel table reference that cannot be translated exactly (an unknown table or column, `#This Row` outside the data rows, a reference beside `:`) | table references are translated to cell ranges first; the ones that cannot be translated exactly are left alone |
 | uses a name scoped to one sheet, or an undefined name | the engine ignores or mis-handles these |
 | is a what-if data table, or the workbook uses the 1904 date system | not supported by the engine |
 | depends on any of the above, directly or through other cells | its value would be computed from a wrong input |
@@ -204,6 +204,129 @@ Checked against an Excel-saved connected table (`ExcelDAX.xlsx` in Packt's
 `tools/regression/check_power_bi_sample.py`: refreshes of the same size, larger
 and smaller change only the sheet, the table and the workbook part, and keep every
 part well formed. Not yet run against a live Power BI tenant.
+
+## Power Query scripts
+
+All of them read the workbook's queries straight from the file, as Excel keeps them
+([MS-QDEFF]); none opens Excel or Power BI Desktop.
+
+| Script | What it does |
+| --- | --- |
+| `extract_power_query.py` | Prints the Power Query (M) of a workbook (`.xlsx`, `.xlsm`) or Power BI file (`.pbix`, `.pbit`), without changing it. Newer `.pbix` files keep each table's M in the compressed data model, read with pbixray. |
+| `convert_power_query_to_trino.py` | Prints each query as one Trino statement, every ODBC source read as Trino. Trino is asked for each table's columns. A query that cannot be converted exactly is left out, with the reason. |
+| `refresh_trino_power_query.py` | Refreshes the workbook's Power Query tables from Trino (and Power BI datasets, combined in DuckDB in process), then calculates, as `recalculate_workbook.py` does. |
+| `check_workbook_compatibility.py` | Says, without changing anything, whether a workbook and the workbooks it links to can be refreshed and calculated here, and what blocks it. |
+
+```bash
+python extract_power_query.py Sales.pbix --json
+python convert_power_query_to_trino.py Sales.xlsx --trino-host trino.example.com --trino-user reader
+python refresh_trino_power_query.py Sales.xlsx Sales.xlsx --trino-host trino.example.com --trino-user reader
+python check_workbook_compatibility.py Sales.xlsx --json
+```
+
+The Trino password, when the server asks for one, is read from the `TRINO_PASSWORD`
+environment variable, never from an argument.
+
+## Function app: the scripts as tools for agents, flows and automation
+
+`function_app.py` serves every script as a tool, three ways, from one catalog in
+`workbook_tools.py`:
+
+| Channel | Address | Key |
+| --- | --- | --- |
+| Model Context Protocol (agents, Copilot Studio) | `/runtime/webhooks/mcp` (streamable HTTP) | the `mcp_extension` system key |
+| HTTP, answered in the request | `POST /api/tools/{tool_name}` | a function key |
+| HTTP job, for flows | `POST /api/tools/{tool_name}/jobs`, then `GET /api/jobs/{job_id}` | a function key to start; the status address needs none, its long random job id is the secret |
+
+A function app's own code can skip HTTP altogether:
+`workbook_tools.default_tools(os.environ).run("recalculate_workbook", arguments)`.
+
+### Tools
+
+| Tool | Arguments | Returns |
+| --- | --- | --- |
+| `recalculate_workbook` | `workbook_base64`, `file_name`, `linked_workbooks` | `workbook_base64`, `file_name`, `content_type`, `report` |
+| `refresh_power_bi_tables` | same | same |
+| `refresh_power_query_tables` | same | same |
+| `refresh_and_recalculate_workbook` (Power Query, then Power BI tables) | same | same |
+| `check_workbook_compatibility` | same | `ready`, `workbooks` (each finding) |
+| `convert_power_query_to_trino` | `m_code`, or `file_base64` and `file_name`; `query_name` | `queries` (name, sql, columns, connection), `left_untouched` (name, reason) |
+| `extract_power_query` | `file_base64`, `file_name` | `file_kind`, `section`, `queries` |
+
+Every file goes in and comes out as base64, as Power Query and Power Automate pass
+files. `linked_workbooks` is a list of `{"file_name": ..., "workbook_base64": ...}`.
+Refusals say why: 400 for wrong arguments, 404 for an unknown tool, 422 for a file
+that cannot be read, 503 for a missing setting. Over Model Context Protocol the same
+reasons come back as `{"error": ..., "error_kind": ...}`.
+
+### Linked workbooks
+
+A link is matched by its file name alone: the workbooks sent with the call are staged
+in a private folder for that call, and nothing is read from the server's own disk,
+whatever path a link stores. A linked workbook that was not sent is asked of
+`LINKED_WORKBOOK_FETCHER` in `function_app.py`, with the location exactly as the
+link stores it (often `\\server\share\folder\Book.xlsx`). A file share helper plugs
+in there:
+
+```python
+class FileShareFetcher:
+    def fetch(self, link_target: str) -> bytes | None:
+        ...  # read the file over SMB; None when it is not there
+
+LINKED_WORKBOOK_FETCHER = FileShareFetcher()
+```
+
+Fetched workbooks' own links are fetched too, up to `MAXIMUM_LINKED_WORKBOOKS`.
+
+### Settings
+
+| Setting | Used for |
+| --- | --- |
+| `TRINO_HOST`, `TRINO_PORT` (443), `TRINO_USER`, `TRINO_HTTP_SCHEME` (https), `TRINO_PASSWORD` | Power Query ODBC sources and the converter |
+| `POWER_BI_TENANT_ID`, `POWER_BI_CLIENT_ID`, `MANAGED_IDENTITY_CLIENT_ID` | Power BI, signed in with the app's managed identity |
+| `DUCKDB_MEMORY_LIMIT` (1GB), `MAXIMUM_UNPACKED_MEGABYTES` (200), `MAXIMUM_LINKED_WORKBOOKS` (50) | limits |
+| `JobStorage__blobServiceUri`, `JobStorage__queueServiceUri`, `JobStorage__credential=managedidentity`, `JobStorage__clientId`; or `JobStorage` as a connection string | HTTP jobs: requests and results in the `workbook-jobs` container, job ids on the `workbook-jobs` queue |
+
+A tool whose server is not configured still runs for workbooks that do not need it;
+a table that needs it is left as it was, and the report names the setting to add.
+`local.settings.example.json` lists them all for running locally.
+
+### Deploying
+
+1. Create a Flex Consumption function app on **Python 3.13**. numpy 1.26 has no
+   package for 3.13, so the app uses numpy 2; "Never a guess" lists the six functions
+   that are not trusted because of it.
+2. Give its managed identity *Storage Blob Data Contributor* and *Storage Queue Data
+   Contributor* on the job storage account, and add a lifecycle rule that deletes
+   blobs in `workbook-jobs` after a day, so results nobody fetched do not stay.
+3. Publish: `func azure functionapp publish <APP_NAME>` from this folder
+   (`.funcignore` leaves out tests, tools and documentation).
+4. Keep calculations from sharing an instance's memory:
+   `az functionapp scale config set --resource-group <GROUP> --name <APP_NAME> --trigger-type http --trigger-settings perInstanceConcurrency=1`.
+   `host.json` already takes one queue message at a time.
+
+### Custom connectors
+
+`connector/` holds two Swagger 2.0 files, made from the catalog by
+`python tools/connector_definitions.py`. Replace `your-function-app.azurewebsites.net`
+with the app's host, then import each one in Power Apps (*Custom connectors*,
+*Import an OpenAPI file*):
+
+- `workbook-tools-actions.swagger.json`: one action per tool for Power Automate and
+  Power Apps, signed in with a function key. Each action starts a job and answers 202
+  with a `Location`; Power Automate polls it until the result comes back, so a
+  workbook may take longer than the 120 seconds a flow waits for one request.
+  In a flow, send `base64(body('Get_file_content'))` and save the result with
+  `base64ToBinary(body('Recalculate_workbook')?['workbook_base64'])`.
+- `workbook-tools-mcp.swagger.json`: the Model Context Protocol server for Copilot
+  Studio agents, signed in with the `mcp_extension` system key.
+
+### Sizes
+
+- Base64 is one third larger than the file it carries. A flow action's message is
+  limited to 100 megabytes, so a workbook up to about 75 megabytes fits.
+- An agent passes the whole base64 text through its conversation, so agents suit
+  small workbooks; flows and automation suit large ones.
 
 ## Running on Azure Functions (Flex Consumption)
 
