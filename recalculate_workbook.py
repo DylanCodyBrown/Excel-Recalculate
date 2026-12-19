@@ -1026,10 +1026,12 @@ def clean_link_target(target: str) -> str:
 
 
 class LinkedWorkbookLocator:
-    """Finds the file a link points at, trying the stored location first, then the file name."""
+    """Finds the file a link points at, trying the stored location first, then the file name. A service that
+    stages the workbooks it was sent turns the stored location off, so a link finds only what was staged."""
 
-    def __init__(self, search_folders: tuple[Path, ...] = ()) -> None:
+    def __init__(self, search_folders: tuple[Path, ...] = (), follow_stored_locations: bool = True) -> None:
         self._search_folders = search_folders
+        self._follow_stored_locations = follow_stored_locations
 
     def locate(self, target: str, linking_folder: Path) -> Path | None:
         for candidate in self._candidates(clean_link_target(target), linking_folder):
@@ -1040,7 +1042,7 @@ class LinkedWorkbookLocator:
     def _candidates(self, location: str, linking_folder: Path) -> Iterator[Path]:
         if not location:
             return
-        if not _is_windows_specific(location):
+        if self._follow_stored_locations and not _is_windows_specific(location):
             stored = Path(location)
             yield stored if stored.is_absolute() else linking_folder / stored
         file_name = PureWindowsPath(location).name
@@ -3024,12 +3026,13 @@ def build_default_recalculator(
     search_folders: tuple[Path, ...] = (),
     maximum_linked_workbooks: int = DEFAULT_MAXIMUM_LINKED_WORKBOOKS,
     maximum_unpacked_megabytes: float = DEFAULT_MAXIMUM_UNPACKED_MEGABYTES,
+    follow_stored_locations: bool = True,
 ) -> WorkbookRecalculator:
     return WorkbookRecalculator(
         reader=OpenpyxlWorkbookReader(),
         checker=FormulaCoverageChecker(VerifiedFunctionCatalog(TRUSTED_FUNCTIONS)),
         calculator=FormulasEngineCalculator(),
-        discoverer=WorkbookChainDiscoverer(LinkedWorkbookLocator(search_folders), maximum_linked_workbooks),
+        discoverer=WorkbookChainDiscoverer(LinkedWorkbookLocator(search_folders, follow_stored_locations), maximum_linked_workbooks),
         writer=CachedValueWriter(),
         log_writer=CalculationLogWriter(),
         size_limit=SizeLimit(maximum_unpacked_megabytes),

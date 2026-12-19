@@ -1,7 +1,7 @@
 [tool.mypy]
 python_version = "3.13"
 strict = true
-files = ["recalculate_workbook.py", "refresh_power_bi_tables.py", "convert_power_query_to_trino.py", "refresh_trino_power_query.py", "check_workbook_compatibility.py", "extract_power_query.py", "duckpq.py", "tests", "tools"]
+files = ["recalculate_workbook.py", "refresh_power_bi_tables.py", "convert_power_query_to_trino.py", "refresh_trino_power_query.py", "check_workbook_compatibility.py", "extract_power_query.py", "workbook_tools.py", "duckpq.py", "tests", "tools"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

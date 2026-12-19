@@ -311,8 +311,10 @@ class CompatibilityChecker:
         maximum_linked_workbooks: int = calculator.DEFAULT_MAXIMUM_LINKED_WORKBOOKS,
         maximum_unpacked_megabytes: float = calculator.DEFAULT_MAXIMUM_UNPACKED_MEGABYTES,
         trino: converter.TrinoClient | None = None,
+        follow_stored_locations: bool = True,
     ) -> None:
-        self._discoverer = calculator.WorkbookChainDiscoverer(calculator.LinkedWorkbookLocator(search_folders), maximum_linked_workbooks)
+        locator = calculator.LinkedWorkbookLocator(search_folders, follow_stored_locations)
+        self._discoverer = calculator.WorkbookChainDiscoverer(locator, maximum_linked_workbooks)
         self._maximum_unpacked_megabytes = maximum_unpacked_megabytes
         self._trino = trino
 

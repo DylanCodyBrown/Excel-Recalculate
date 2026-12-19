@@ -515,6 +515,36 @@ def test_a_search_folder_finds_a_workbook_that_moved(tmp_path: Path) -> None:
     assert cached_values(output, "Front") == {"B1": 12}
 
 
+def test_without_stored_locations_a_link_is_found_only_by_file_name_in_the_search_folders(tmp_path: Path) -> None:
+    stored = tmp_path / "stored"
+    staged = tmp_path / "staged"
+    stored.mkdir()
+    staged.mkdir()
+    build_workbook(stored, single_sheet("Data", {"A1": 4}), "source.xlsx")
+    root = build_workbook(staged, single_sheet("Front", {"B1": "=[1]Data!A1*3"}), "root.xlsx")
+    add_external_link(root, str(stored / "source.xlsx"), ["Data"])
+
+    locator = subject.LinkedWorkbookLocator((staged,), follow_stored_locations=False)
+
+    assert locator.locate(str(stored / "source.xlsx"), staged) is None
+    build_workbook(staged, single_sheet("Data", {"A1": 5}), "source.xlsx")
+    assert locator.locate(str(stored / "source.xlsx"), staged) == (staged / "source.xlsx").resolve()
+
+
+def test_the_default_recalculator_can_be_kept_to_its_search_folders(tmp_path: Path) -> None:
+    stored = tmp_path / "stored"
+    staged = tmp_path / "staged"
+    stored.mkdir()
+    staged.mkdir()
+    build_workbook(stored, single_sheet("Data", {"A1": 4}), "source.xlsx")
+    root = build_workbook(staged, single_sheet("Front", {"B1": "=[1]Data!A1*3"}), "root.xlsx")
+    add_external_link(root, str(stored / "source.xlsx"), ["Data"])
+
+    recalculator = subject.build_default_recalculator(search_folders=(staged,), follow_stored_locations=False)
+
+    assert [member.path.name for member in recalculator.discover_chain(root).members] == ["root.xlsx"]
+
+
 def test_workbooks_that_link_to_each_other_are_each_visited_once(tmp_path: Path) -> None:
     first = build_workbook(tmp_path, single_sheet("One", {"A1": 1, "B1": "=A1+1"}), "first.xlsx")
     second = build_workbook(tmp_path, single_sheet("Two", {"A1": "=[1]One!A1*5"}), "second.xlsx")
