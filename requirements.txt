@@ -5,3 +5,4 @@ schedula==1.6.15
 azure-identity==1.27.1  # only for refresh_power_bi_tables.py
 duckdb==2.0.1  # only for refresh_trino_power_query.py (combining queries that read more than Trino)
 trino==0.341.0  # only for the command lines of the Trino scripts; a function app passes its own client
+pbixray==0.15.5  # only for extract_power_query.py on newer Power BI files (.pbix)

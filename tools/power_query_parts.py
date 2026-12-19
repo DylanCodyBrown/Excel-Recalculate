@@ -56,15 +56,20 @@ def mashup_connection_xml(query_name: str) -> str:
 
 
 def data_mashup_item(section: str) -> bytes:
-    """The customXml item holding the queries: [MS-QDEFF] 2.2, written in UTF-16 with its byte order mark."""
+    """The customXml item holding the queries: the stream's base64, written in UTF-16 with its byte order mark."""
+    encoded = base64.b64encode(data_mashup_stream(section)).decode()
+    item = f'<?xml version="1.0" encoding="utf-16"?><DataMashup xmlns="{DATA_MASHUP_NAMESPACE}">{encoded}</DataMashup>'
+    return b"\xff\xfe" + item.encode("utf-16-le")
+
+
+def data_mashup_stream(section: str) -> bytes:
+    """[MS-QDEFF] 2.2: Version 0, then each part with its length; a Power BI file keeps it raw as DataMashup."""
     package = io.BytesIO()
     with zipfile.ZipFile(package, "w") as inner:
         inner.writestr("[Content_Types].xml", "<Types/>")
         inner.writestr("Formulas/Section1.m", "\ufeff" + section)
     fields = (package.getvalue(), b"<Permissions/>", b"<Metadata/>", b"")
-    stream = struct.pack("<I", 0) + b"".join(struct.pack("<I", len(field)) + field for field in fields)
-    item = f'<?xml version="1.0" encoding="utf-16"?><DataMashup xmlns="{DATA_MASHUP_NAMESPACE}">{base64.b64encode(stream).decode()}</DataMashup>'
-    return b"\xff\xfe" + item.encode("utf-16-le")
+    return struct.pack("<I", 0) + b"".join(struct.pack("<I", len(field)) + field for field in fields)
 
 
 def _mashup_item_properties() -> dict[str, bytes]:
