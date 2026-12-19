@@ -1,7 +1,7 @@
 """Check that loading only what the formulas reach changes speed, not answers.
 
 The shipped calculator starts from the root workbook's formulas and loads a range
-of constants as one block (FormulasEngineCalculator, constant_range_model). This
+of constants as one block (FormulasEngineCalculator, efficient_engine_model). This
 compares its results with the engine's full loader, which compiles every cell of
 every sheet, for every formula cell. It runs on random workbooks and on any
 workbooks given on the command line.

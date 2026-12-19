@@ -315,9 +315,12 @@ NOW, TODAY, RAND) are excluded from the comparison and listed separately.
    on a real 4,096 megabyte instance.
 5. File store adapters (local disk, Server Message Block) and the queue-triggered
    Function App entry point around `WorkbookRecalculator`.
-6. Raise the formula ceiling (about 80,000 at 4,096 megabytes): the engine keeps
-   about 37 kilobytes per formula. Options: compile identical relative formulas
-   once, or calculate a very large workbook in parts.
+6. ~~Raise the formula ceiling past 80,000~~ (done: formulas of the same shape
+   share one compiled graph; 200,000 filled-down formulas at 3,386 megabytes).
+   Still open: every formula is still compiled once before it is shared, so load
+   time grows with the formula count (about 2 seconds per 1,000); and formulas
+   of many different shapes still cost about 37 kilobytes each. Calculating a very
+   large workbook in parts would lift both.
 7. Run the regression against the GRID-is spreadsheet-benchmark workbooks saved by
    Excel to widen the verified function list, and measure how often Excel's
    near-zero compensation changes a written value (Microsoft's example,

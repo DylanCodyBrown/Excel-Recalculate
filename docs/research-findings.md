@@ -223,8 +223,22 @@ the README.
   range once per calculation, and testing a condition once per distinct value,
   took the 120,000-row lookup case from 225 to 89 seconds.
 - **Memory per formula.** About 37 kilobytes in the engine's graph, whatever the
-  formula. Releasing the engine's cell and workbook objects after loading freed
-  nothing measurable. Ceiling at 4,096 megabytes: about 80,000 formulas.
+  formula: each formula compiles to its own dispatcher (about 29 kilobytes) plus
+  its node in the workbook's graph. Releasing the engine's cell and workbook objects
+  after loading freed nothing measurable. Ceiling at 4,096 megabytes without sharing: about 80,000
+  formulas.
+- **Sharing compiled formulas.** Formulas of the same shape (openpyxl's
+  `Translator` gives the same text when both are moved to the far corner of the
+  sheet, XFD1048576) compile to the same graph except for their input names. The
+  engine orders a compiled formula's inputs by name, not by position, so inputs
+  are matched through the order of the references in the formula text (the
+  engine's parser returns its tokens in order). Two traps found by tests: the
+  engine works out `ROW()` and `COLUMN()` while compiling and stores the answer
+  inside the graph (`D1` gave 904, row 9's answer), so graphs are shared only when
+  every value stored at compile time is the same; and `LET` parameter names parse
+  as references with no name, which stopped a whole workbook from loading until
+  such formulas were left unshared. With sharing: about 16 kilobytes per filled-down
+  formula; 100,000 formulas at 1,752 megabytes and 200,000 at 3,386 megabytes.
 - **Memory per data cell.** About 850 megabytes per million filled cells (the
   engine reads each workbook whole with openpyxl). Files unpack to about 10 times
   their size; 157 unpacked megabytes peaked at 3,150 megabytes, 261 ran out.

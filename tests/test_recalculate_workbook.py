@@ -797,3 +797,74 @@ def test_linked_workbooks_that_together_pass_the_size_limit_leave_the_root_untou
 
     assert unsupported_reasons(report)["C1"] == {subject.UnsupportedReason.NOT_ENOUGH_MEMORY}
     assert formulas_of(output)["Front!C1"] == "=[1]Middle!B1*10"
+
+
+def test_a_formula_shares_its_template_with_inputs_matched_by_reference_not_by_name_order() -> None:
+    template = subject.FormulaTemplate(None, ("GRID!A9", "GRID!A10"), ("GRID!A10", "GRID!A9"), ())
+
+    order = subject.shared_argument_order(template, ("GRID!A10", "GRID!A11"), ("GRID!A10", "GRID!A11"))
+
+    assert order == (1, 0)  # the template's first input, A10, is this cell's second reference, A11
+
+
+def test_a_formula_whose_references_merge_does_not_share_its_template() -> None:
+    template = subject.FormulaTemplate(None, ("GRID!A1", "GRID!A2"), ("GRID!A1", "GRID!A2"), ())  # =A1+$A$2 in row 2
+
+    order = subject.shared_argument_order(template, ("GRID!A2", "GRID!A2"), ("GRID!A2",))  # the same formula in row 3
+
+    assert order is None
+
+
+def build_filled_down_formulas(workbook: Workbook) -> None:
+    sheet = workbook.active
+    assert sheet is not None
+    sheet.title = "Grid"
+    for row in range(1, 31):
+        sheet[f"A{row}"] = row
+        sheet[f"B{row}"] = f"=A{row}*10+A{row + 1}"  # its inputs sort the other way round from row 9 to row 10
+        sheet[f"C{row}"] = f"=B{row}+$A$1+A$2"
+        sheet[f"D{row}"] = f"=ROW()*100+COLUMN()"
+        sheet[f"E{row}"] = f"=A{row}+$A$3"  # in row 3 both references are the same cell
+        sheet[f"F{row}"] = f'=IF(A{row}>15,"high","low")&A{row}'
+
+
+def test_formulas_filled_down_give_each_row_its_own_answer(tmp_path: Path) -> None:
+    output, report = recalculate(build_workbook(tmp_path, build_filled_down_formulas))
+
+    values = cached_values(output, "Grid")
+    assert report.status is subject.RecalculationStatus.COMPLETE
+    for row in range(1, 31):
+        following = row + 1 if row < 30 else 0
+        assert values[f"B{row}"] == row * 10 + following
+        assert values[f"C{row}"] == row * 10 + following + 1 + 2
+        assert values[f"D{row}"] == row * 100 + 4
+        assert values[f"E{row}"] == row + 3
+        assert values[f"F{row}"] == ("high" if row > 15 else "low") + str(row)
+
+
+def build_formulas_with_let_parameters(workbook: Workbook) -> None:
+    sheet = workbook.active
+    assert sheet is not None
+    sheet.title = "Grid"
+    sheet["A1"] = 5
+    sheet["B1"] = "=_xlfn.LET(_xlpm.x,1,_xlpm.x+A1)"  # LET's parameter names parse as references with no cell behind them
+    sheet["C1"] = "=A1*2"
+
+
+def test_a_formula_with_let_parameters_does_not_stop_the_others_from_being_calculated(tmp_path: Path) -> None:
+    output, _ = recalculate(build_workbook(tmp_path, build_formulas_with_let_parameters))
+
+    assert cached_values(output, "Grid")["C1"] == 10
+
+
+def test_formulas_filled_down_share_one_compiled_graph(tmp_path: Path) -> None:
+    import formulas  # type: ignore[import-untyped]
+
+    path = build_workbook(tmp_path, build_filled_down_formulas, "workbook-1.xlsx")
+    model = subject.efficient_engine_model()
+    model.basedir = str(tmp_path)
+    with subject._engine_progress_bars_disabled():
+        model.from_ranges(*(f"'[workbook-1.xlsx]GRID'!B{row}" for row in range(1, 31))).finish(complete=False)
+
+    assert isinstance(model, formulas.ExcelModel)
+    assert model.formula_shapes.shared_count == 29

@@ -38,6 +38,7 @@ Running it twice on the same input gives byte-identical output.
 from __future__ import annotations
 
 import argparse
+import functools
 import gc
 import json
 import logging
@@ -49,7 +50,7 @@ import sys
 import tempfile
 import zipfile
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -1017,7 +1018,8 @@ class FormulasEngineCalculator:
     compiles the named cells and, following their references, every cell they
     depend on, in this or a linked workbook. Cells nothing refers to are never
     loaded. A range holding only constants becomes one node (see
-    constant_range_model) instead of one node per cell.
+    efficient_engine_model) instead of one node per cell, and formulas of the
+    same shape share one compiled graph (FormulaShapes).
     """
 
     def calculate(self, request: CalculationRequest) -> CalculationOutcome:
@@ -1094,7 +1096,7 @@ def engine_names_of(request: CalculationRequest) -> tuple[str, ...]:
 
 def engine_model_for(request: CalculationRequest) -> Any:  # the engine is untyped
     """A model that reads every workbook from the staging folder (ExcelModel.basedir)."""
-    model = constant_range_model()
+    model = efficient_engine_model()
     model.basedir = str(request.root_path.parent)
     return model
 
@@ -1102,25 +1104,42 @@ def engine_model_for(request: CalculationRequest) -> Any:  # the engine is untyp
 ENGINE_CONSTANT_DATA_TYPES = frozenset({"n", "s", "b"})  # openpyxl data types: number, text, logical
 
 
-def constant_range_model() -> Any:  # the engine is untyped
-    """An engine model that loads a range holding only constants as one node.
+def efficient_engine_model() -> Any:  # the engine is untyped
+    """An engine model that loads constant ranges as one block and shares compiled formulas.
 
-    The engine adds one node per cell of every range a formula reads, so a lookup
-    over 120,000 rows costs 120,000 nodes and their bookkeeping. When the engine
-    asks how to load a range (its add_anchor hook) and every cell of the range is
-    a constant outside any array formula, this model adds one node that returns
-    the whole block. Values are read the way the engine reads them (numbers
-    rounded to 15 decimal places, an empty cell is the engine's EMPTY token), and
-    the engine's own output filter still shapes the result.
-    tools/stress/differential_engine_test.py compares the two loaders.
+    Constant ranges: the engine adds one node per cell of every range a formula
+    reads, so a lookup over 120,000 rows costs 120,000 nodes and their bookkeeping.
+    When the engine asks how to load a range (its add_anchor hook) and every cell
+    of the range is a constant outside any array formula, this model adds one node
+    that returns the whole block. Values are read the way the engine reads them
+    (numbers rounded to 15 decimal places, an empty cell is the engine's EMPTY
+    token), and the engine's own output filter still shapes the result.
+
+    Shared formulas: the engine compiles every formula into its own small graph,
+    about 29 kilobytes each. A formula filled down or across builds the same graph
+    with different inputs, so each compiled cell (its _compile_cell hook) is
+    offered to FormulaShapes, which lets it run on the first graph of its shape.
+
+    tools/stress/differential_loading_test.py compares this model with the engine's own.
     """
-    import functools
-
     import formulas
     from formulas.cell import format_output  # type: ignore[import-untyped]
     from formulas.ranges import _shape  # type: ignore[import-untyped]
 
-    class ConstantRangeModel(formulas.ExcelModel):  # type: ignore[misc]
+    recording_cell = reference_recording_cell_type()
+
+    class EfficientModel(formulas.ExcelModel):  # type: ignore[misc]
+        def __init__(self) -> None:
+            super().__init__()
+            self.formula_shapes = FormulaShapes()
+
+        def _compile_cell(self, crd: str, val: object, context: dict[str, object], check_formula: bool, references: object) -> object:
+            """The engine's _compile_cell with a cell that remembers its references, then offered for sharing."""
+            cell = recording_cell(crd, val, context=context, check_formula=check_formula)
+            cell.compile(references=references, context=context)
+            self.formula_shapes.share(cell, crd, val, context)
+            return cell
+
         def add_anchor(self, rng: dict[str, object], data_nodes: object = None, context: object = None, set_ref: bool = True) -> bool:
             if super().add_anchor(rng, data_nodes, context, set_ref):
                 return True
@@ -1143,7 +1162,176 @@ def constant_range_model() -> Any:  # the engine is untyped
             self.dsp.add_function(function_id=f"=CONSTANT({name})", function=ConstantBlock(block), inputs=None, outputs=[name])
             return True
 
-    return ConstantRangeModel()
+    return EfficientModel()
+
+
+@functools.cache
+def reference_recording_cell_type() -> Any:  # a subclass of the untyped engine's Cell
+    """The engine's Cell, remembering the names of its references in the order the formula writes them.
+
+    The engine's parser returns the formula's tokens in order, but Cell keeps only
+    the expression tree. The parser subclass keeps the reference names of the last
+    formula it parsed; the cell copies them as soon as its own parse is done.
+    """
+    from formulas.cell import Cell
+    from formulas.parser import Parser  # type: ignore[import-untyped]
+    from formulas.tokens.operand import Range  # type: ignore[import-untyped]
+
+    class ReferenceRecordingParser(Parser):  # type: ignore[misc]
+        last_reference_names: tuple[str, ...] | None = None
+
+        def ast(self, expression: str, context: object = None) -> tuple[list[object], object]:
+            tokens, builder = super().ast(expression, context=context)
+            self.last_reference_names = reference_names_in(tokens, Range)
+            return tokens, builder
+
+    class ReferenceRecordingCell(Cell):  # type: ignore[misc]
+        parser = ReferenceRecordingParser(True)
+
+        def __init__(self, *arguments: object, **keywords: object) -> None:
+            self.parser.last_reference_names = None
+            super().__init__(*arguments, **keywords)
+            self.reference_names: tuple[str, ...] | None = self.parser.last_reference_names
+
+    return ReferenceRecordingCell
+
+
+def reference_names_in(tokens: Sequence[object], reference_type: type) -> tuple[str, ...] | None:
+    """The engine's name of each reference, in formula order; None when any has none.
+
+    LET's parameter names parse as references with no cell behind them, and the
+    engine gives them no name; such formulas keep their own graphs.
+    """
+    references: list[Any] = [token for token in tokens if isinstance(token, reference_type)]
+    if any("expr" not in reference.attr for reference in references):
+        return None
+    return tuple(str(reference.node_id) for reference in references)
+
+
+FAR_CORNER = "XFD1048576"  # every formula is moved here to compare shapes: the move never leaves the sheet
+
+
+@dataclass(frozen=True)
+class FormulaTemplate:
+    compiled: Any  # the engine's compiled formula (a schedula DispatchPipe)
+    reference_names: tuple[str, ...]
+    input_names: tuple[str, ...]
+    baked_constants: tuple[tuple[str, str], ...]
+
+    @classmethod
+    def of(cls, cell: Any) -> FormulaTemplate:
+        compiled = cell.func.func
+        return cls(compiled, cell.reference_names, tuple(compiled.inputs), baked_constants_of(compiled))
+
+
+class FormulaShapes:
+    """Lets formulas of the same shape run on one compiled graph.
+
+    Two formulas have the same shape when openpyxl's formula translator, moving
+    each to the far corner of the sheet, gives the same text on the same sheet:
+    =A9+A10 in C9 and =A10+A11 in C10 both become =XFB1048576+XFB1048577.
+    The engine compiles such formulas into identical graphs except for the names
+    of their inputs, and orders inputs by name, not by position in the formula.
+    So the n-th reference of one formula is matched with the n-th of the other,
+    and a cell shares the first graph only when that match is one to one over
+    all inputs. Not shared: array formulas, formulas whose graph holds their
+    own position (implicit intersection reads it), and formulas whose values
+    worked out while compiling differ (ROW() and COLUMN() are worked out then).
+    """
+
+    def __init__(self) -> None:
+        self._templates: dict[tuple[object, object, str], FormulaTemplate] = {}
+        self.shared_count = 0
+
+    def share(self, cell: Any, coordinate: str, formula_text: object, context: Mapping[str, object]) -> None:
+        """Runs the cell on the first graph of its shape, or makes it that graph."""
+        if not isinstance(formula_text, str) or not _can_share(cell, coordinate):
+            return
+        key = _shape_key(formula_text, coordinate, context)
+        if key is None:
+            return
+        template = self._templates.get(key)
+        if template is None:
+            self._templates[key] = FormulaTemplate.of(cell)
+            return
+        if baked_constants_of(cell.func.func) != template.baked_constants:
+            return
+        order = shared_argument_order(template, cell.reference_names, tuple(cell.func.inputs))
+        if order is not None:
+            self._run_on_template(cell, template, order)
+
+    def _run_on_template(self, cell: Any, template: FormulaTemplate, order: tuple[int, ...]) -> None:
+        from formulas.cell import wrap_cell_func
+
+        cell.func = wrap_cell_func(SharedFormula(template.compiled, order, cell.func.inputs, cell.func.__name__), cell._args)
+        self.shared_count += 1
+
+
+def _can_share(cell: Any, coordinate: str) -> bool:
+    """A single-cell formula, compiled, with every reference named, and not reading its own position."""
+    compiled = getattr(cell.func, "func", None)
+    is_array_formula = ":" in coordinate
+    return compiled is not None and not is_array_formula and cell.reference_names is not None and not _holds_own_position(compiled)
+
+
+def baked_constants_of(compiled: Any) -> tuple[tuple[str, str], ...]:
+    """Every value the engine worked out while compiling, such as ROW() of the cell itself.
+
+    Two formulas of the same shape differ in these when a part of the formula
+    depends on where it stands; such formulas must keep their own graphs.
+    """
+    return tuple(sorted((str(name), repr(value)) for name, value in compiled.dsp.default_values.items()))
+
+
+def _holds_own_position(compiled: Any) -> bool:
+    from formulas.cell import CELL
+
+    return CELL in compiled.dsp.nodes
+
+
+def _shape_key(formula_text: str, coordinate: str, context: Mapping[str, object]) -> tuple[object, object, str] | None:
+    from openpyxl.formula.translate import Translator
+
+    try:
+        moved = Translator(formula_text, origin=coordinate).translate_formula(FAR_CORNER)
+    except Exception:  # a formula the translator cannot move is simply not shared
+        return None
+    return context.get("excel"), context.get("sheet"), moved
+
+
+def shared_argument_order(template: FormulaTemplate, reference_names: tuple[str, ...], input_names: tuple[str, ...]) -> tuple[int, ...] | None:
+    """For each input of the template, the position of the matching input of this cell; None when they do not match one to one."""
+    if len(reference_names) != len(template.reference_names) or len(input_names) != len(template.input_names):
+        return None
+    template_to_cell: dict[str, str] = {}
+    cell_to_template: dict[str, str] = {}
+    for template_name, cell_name in zip(template.reference_names, reference_names):
+        if template_to_cell.setdefault(template_name, cell_name) != cell_name or cell_to_template.setdefault(cell_name, template_name) != template_name:
+            return None
+    position = {name: index for index, name in enumerate(input_names)}
+    order = [position.get(template_to_cell.get(name, ""), -1) for name in template.input_names]
+    return None if -1 in order or len(set(order)) != len(order) else tuple(order)
+
+
+class SharedFormula:
+    """A cell's formula run on another cell's compiled graph of the same shape.
+
+    The engine calls a compiled formula with one value per input, in the order of
+    its inputs; the values are put in the template's order before the call.
+    inputs, outputs, dsp and __name__ are the attributes the engine reads from a
+    compiled formula; inputs stay this cell's own.
+    """
+
+    def __init__(self, template: Any, order: tuple[int, ...], inputs: Any, name: str) -> None:
+        self._template = template
+        self._order = order
+        self.inputs = inputs
+        self.outputs = template.outputs
+        self.dsp = template.dsp
+        self.__name__ = name
+
+    def __call__(self, *values: object) -> object:
+        return self._template(*(values[index] for index in self._order))
 
 
 @dataclass(frozen=True)
@@ -1219,8 +1407,6 @@ def _silence_engine_logging() -> None:
 @contextmanager
 def _engine_progress_bars_disabled() -> Iterator[None]:
     """The engine draws progress bars on standard error; a service has no terminal to show them."""
-    import functools
-
     import formulas.excel  # type: ignore[import-untyped]
 
     progress_module = formulas.excel.tqdm
@@ -1347,8 +1533,6 @@ class PreparedLookupRanges:
         return self._value_part(value, lower) + prepared[:4] + (bool(match_type),) + prepared[4:]
 
     def registrations(self) -> tuple[tuple[dict[str, object], str, object], ...]:
-        import functools
-
         from formulas.functions import get_error, wrap_ufunc
 
         functions: dict[str, object] = getattr(self._engine, "FUNCTIONS")
@@ -1426,7 +1610,6 @@ class PreparedCriteriaRanges:
 
     def registrations(self, function_tables: Iterable[dict[str, object]]) -> tuple[tuple[dict[str, object], str, object], ...]:
         """Each criteria function registered as the engine registers it, with the prepared filters."""
-        import functools
         import inspect
 
         from formulas.functions import wrap_func
@@ -1537,7 +1720,7 @@ def single_cell_index_registration(engine_lookup: object) -> object:
     import numpy
     from formulas.functions import COMPILING, Array, get_error, parse_ranges, wrap_func, wrap_impure_func
     from formulas.ranges import Ranges
-    from formulas.tokens.operand import _index2col  # type: ignore[import-untyped]
+    from formulas.tokens.operand import _index2col
 
     engine_index = getattr(engine_lookup, "xindex")
 

@@ -74,6 +74,14 @@ backward references, chains that cross sheets back and forth, a 300-step chain i
 shuffled positions over three sheets, aggregates over formula cells, and names that
 point at formula cells. Expected values in those tests are computed independently.
 
+Formulas filled down a column share one compiled graph. `=A9*10+A10` in B9 and
+`=A10*10+A11` in B10 have the same shape: openpyxl's formula translator moves
+both to the same text. The second formula runs on the first one's graph with its
+own inputs, matched reference by reference. A formula keeps its own graph when
+the match is not one to one (`=A2+$A$3` in row 3 names one cell twice), when it
+is an array formula, when it uses `LET`, or when the engine worked something out
+from its position while compiling (`ROW()`, `COLUMN()`, implicit intersection).
+
 ## Never a guess
 
 A formula is left untouched (and listed in the report) when it:
@@ -102,7 +110,8 @@ one of your own workbooks saved by desktop Excel is the next step.
 
 Every speed-up is checked against the unmodified engine by differential tests on
 random workbooks (`tools/stress/differential_*.py`): about 25,000 lookup and
-criteria results and 32,473 formula cells of the 83 sample workbooks, 0 different.
+criteria results, 34,343 formula cells of the 83 sample workbooks and 60 random
+ones, and 56,160 filled-down formulas calculated with and without sharing, 0 different.
 
 **Volume, under Flex Consumption's 4,096 megabyte instance** (run by
 `tools/stress/stress_test.py`: the tool in its own process limited to 4,096
@@ -116,17 +125,23 @@ megabytes of address space and 2 cores, 30-minute timeout):
 | table of 600,000 rows | 15.6 MB | 24,000 | 650 s | 3,150 MB | all written, 0 wrong |
 | table of 800,000 or 1,000,000 rows | 21-26 MB | | 0.4 s | | refused: over the size limit |
 | SUM and COUNT over 1,000,000 cells | 7.7 MB | 4 | 32 s | 798 MB | all written, 0 wrong |
-| 50,000 small formulas | 0.6 MB | 50,000 | 110 s | 2,289 MB | all written, 0 wrong |
-| 80,000 small formulas | 0.9 MB | 80,000 | 176 s | 3,610 MB | all written, 0 wrong |
-| 100,000 or more small formulas | 1.1 MB+ | 100,000+ | about 3 min | about 3,880 MB | left untouched: not enough memory |
+| 80,000 small formulas | 0.9 MB | 80,000 | 167 s | 1,433 MB | all written, 0 wrong |
+| 100,000 small formulas | 1.1 MB | 100,000 | 199 s | 1,752 MB | all written, 0 wrong |
+| 200,000 small formulas | 2.3 MB | 200,000 | 376 s | 3,386 MB | all written, 0 wrong |
+| 1,000,000 small formulas | 11.5 MB | 1,000,000 | 583 s | 3,860 MB | left untouched: not enough memory |
 | chain of 20,000 formulas, each needing the one above | 0.2 MB | 19,999 | 38 s | 881 MB | all written, 0 wrong |
+| chain of 100,000 formulas | 0.8 MB | 99,999 | 161 s | 1,379 MB | all written, 0 wrong |
 | 5,000 defined names | 0.1 MB | 5,000 | 46 s | 469 MB | all written, 0 wrong |
 | chain of 25 linked workbooks | | 1 | 13 s | 310 MB | written, 0 wrong |
 | 250 sheets with odd names, circular references, extreme numbers, hostile text | | | 1-2 s | | correct or left untouched with the reason |
 | corrupt, truncated, empty, legacy `.xls`, 1.2 gigabytes when unpacked | | | 0.4 s | | refused with a message, nothing written |
 
 The two ceilings, for a 4,096 megabyte instance:
-- **Formulas:** about 80,000. The engine keeps roughly 37 kilobytes per formula.
+- **Formulas:** about 200,000 when they are filled down (the same formula
+  copied along a column or row, as automations write them). Formulas of the
+  same shape share one compiled graph, which leaves about 16 kilobytes per
+  formula; each formula of a different shape still costs about 37 kilobytes,
+  so about 80,000 of those fit.
 - **Data:** about 600,000 rows of 5 columns (a file that unpacks to about 160
   megabytes). The size limit refuses larger files in under a second.
 
