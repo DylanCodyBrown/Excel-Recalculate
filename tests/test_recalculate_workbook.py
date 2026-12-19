@@ -696,3 +696,53 @@ def test_an_unreadable_file_is_refused_with_a_message_and_no_output(tmp_path: Pa
     assert "cannot recalculate" in capsys.readouterr().err
     assert not output.exists()
     assert broken.read_bytes() == b"not a workbook"
+
+
+def build_back_sheet_report(workbook: Workbook) -> None:
+    """A header-and-rows table on a back sheet, read many times by the front sheet."""
+    front = workbook.active
+    assert front is not None
+    front.title = "Report"
+    data = workbook.create_sheet("Data")
+    data.append(["Identifier", "Region", "Amount"])
+    for row in (("A-1", "East", 10), ("A-2", "West", 20), ("A-3", "East", 30), ("A-4", None, 40), ("A-5", "west", 50)):
+        data.append(list(row))
+    front["A1"] = "=INDEX(Data!$C$2:$C$6,MATCH(\"A-3\",Data!$A$2:$A$6,0))"
+    front["A2"] = "=INDEX(Data!$C$2:$C$6,MATCH(\"A-5\",Data!$A$2:$A$6,0))"
+    front["A3"] = "=VLOOKUP(\"A-2\",Data!$A$2:$C$6,3,FALSE)"
+    front["A4"] = "=IFERROR(INDEX(Data!$C$2:$C$6,MATCH(\"none\",Data!$A$2:$A$6,0)),\"missing\")"
+    front["A5"] = "=INDEX(Data!$C$2:$C$6,9)"
+    front["B1"] = "=SUMIFS(Data!$C$2:$C$6,Data!$B$2:$B$6,\"East\")"
+    front["B2"] = "=SUMIFS(Data!$C$2:$C$6,Data!$B$2:$B$6,\"WEST\")"
+    front["B3"] = "=COUNTIFS(Data!$B$2:$B$6,\"\")"
+    front["B4"] = "=AVERAGEIFS(Data!$C$2:$C$6,Data!$B$2:$B$6,\"<>East\")"
+    front["B5"] = "=SUMIF(Data!$B$2:$B$6,\"*st\",Data!$C$2:$C$6)"
+    front["B6"] = "=COUNTIF(Data!$C$2:$C$6,\">25\")"
+
+
+def test_lookups_and_criteria_reading_one_table_many_times_give_excel_answers(tmp_path: Path) -> None:
+    output, report = recalculate(build_workbook(tmp_path, build_back_sheet_report))
+
+    assert report.status is subject.RecalculationStatus.COMPLETE
+    assert cached_values(output, "Report") == {
+        "A1": 30, "A2": 50, "A3": 20, "A4": "missing", "A5": "#REF!",
+        "B1": 40, "B2": 70, "B3": 1, "B4": 110 / 3, "B5": 110, "B6": 3,
+    }
+
+
+def test_formulas_nothing_refers_to_are_still_calculated(tmp_path: Path) -> None:
+    def fill(workbook: Workbook) -> None:
+        front = workbook.active
+        assert front is not None
+        front.title = "Front"
+        front["A1"] = "=Used!A1*2"
+        workbook.create_sheet("Used")["A1"] = 21
+        unused = workbook.create_sheet("Unused")
+        for row in range(1, 2001):
+            unused.append([row, f"=A{row}+1"])
+
+    output, report = recalculate(build_workbook(tmp_path, fill))
+
+    assert cached_values(output, "Front") == {"A1": 42}
+    assert cached_values(output, "Unused")["B2000"] == 2001
+    assert report.status is subject.RecalculationStatus.COMPLETE
