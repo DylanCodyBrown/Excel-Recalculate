@@ -2115,8 +2115,13 @@ def _odbc_connection(run: _Run, node: Node, value: Any) -> Any:
     if isinstance(plain, Unknown | str):
         return plain
     if isinstance(plain, dict) and all(isinstance(v, str | int | float | bool) for v in plain.values()):
-        return ";".join(f"{key}={part}" for key, part in plain.items())
+        return joined_connection(plain)
     raise run.fail(node, "An ODBC connection is a text or a record of its parts.", "Odbc.DataSource")
+
+
+def joined_connection(parts: Mapping[str, Any]) -> str:
+    """A connection record's parts as a connection string: key=value;key=value."""
+    return ";".join(f"{key}={part}" for key, part in parts.items())
 
 
 def _odbc_data_source(run: _Run, node: Node, args: list[Any]) -> Any:
@@ -3610,7 +3615,19 @@ NOT_ODBC = "only ODBC sources are read through Trino"
 TRINO_TABLE_PARTS = 3  # catalog, schema, table
 
 
-def trino_relation(source: Source) -> str:
+class NavigatedSource(Protocol):
+    """A source as a compiler records it: this converter's Source, or duckpq's."""
+
+    @property
+    def query(self) -> str | None: ...
+
+    @property
+    def navigation(self) -> tuple[Mapping[str, Any], ...]: ...
+
+    def words(self) -> str: ...
+
+
+def trino_relation(source: NavigatedSource) -> str:
     """Where an ODBC source's rows come from in Trino SQL: its navigation as catalog.schema.table (the
     Database, Schema and Table it picks; fewer parts leave the rest to the connection's defaults), or its
     native query as it is written, in brackets."""

@@ -65,6 +65,11 @@ def add_connected_table(workbook: Workbook, sheet_name: str, top_left: str, colu
 
 
 def attach_power_bi_query(path: Path, model_id: str, query: str, connection_name: str = "Connection") -> None:
+    attach_query_table(path, _power_bi_connection_xml(model_id, query, connection_name))
+
+
+def attach_query_table(path: Path, connection_xml: str, extra_parts: dict[str, bytes] | None = None) -> None:
+    """Turn the workbook's one table into a query table bound to the connection element given (id 1)."""
     with zipfile.ZipFile(path) as archive:
         parts = {name: archive.read(name) for name in archive.namelist()}
     table_part = _connected_table_part(parts)
@@ -72,7 +77,8 @@ def attach_power_bi_query(path: Path, model_id: str, query: str, connection_name
     parts[table_part] = _as_query_table(parts[table_part].decode()).encode()
     parts[_relationships_of(table_part)] = _relationships_xml("rId1", "queryTable", "../queryTables/queryTable1.xml").encode()
     parts["xl/queryTables/queryTable1.xml"] = _query_table_xml(parts[table_part].decode()).encode()
-    parts["xl/connections.xml"] = _connections_xml(model_id, query, connection_name).encode()
+    parts["xl/connections.xml"] = _connections_xml(connection_xml).encode()
+    parts.update(extra_parts or {})
     parts["xl/_rels/workbook.xml.rels"] = _with_relationship(parts["xl/_rels/workbook.xml.rels"].decode(), "connections", "connections.xml").encode()
     parts["[Content_Types].xml"] = _with_content_types(parts["[Content_Types].xml"].decode()).encode()
     parts["xl/workbook.xml"] = _with_query_table_name(parts["xl/workbook.xml"].decode(), sheet_index, table_reference).encode()
@@ -119,12 +125,15 @@ def _query_table_xml(table_xml: str) -> str:
     )
 
 
-def _connections_xml(model_id: str, query: str, connection_name: str) -> str:
+def _connections_xml(connection_xml: str) -> str:
+    return f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<connections xmlns="{MAIN_NAMESPACE}">{connection_xml}</connections>'
+
+
+def _power_bi_connection_xml(model_id: str, query: str, connection_name: str) -> str:
     return (
-        f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<connections xmlns="{MAIN_NAMESPACE}">'
         f'<connection id="1" keepAlive="1" name={quoteattr(connection_name)} type="5" refreshedVersion="6" background="1" saveData="1">'
         f"<dbPr connection={quoteattr(power_bi_connection_string(model_id))} command={quoteattr(excel_escaped_command(query))} commandType=\"4\"/>"
-        "</connection></connections>"
+        "</connection>"
     )
 
 

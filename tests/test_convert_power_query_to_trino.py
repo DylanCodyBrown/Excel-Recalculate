@@ -7,11 +7,9 @@ changed, so the answers must not. The tests that are new here cover what Trino d
 
 from __future__ import annotations
 
-import base64
 import datetime as dt
 import io
 import math
-import struct
 import zipfile
 from collections.abc import Sequence
 from typing import Any
@@ -21,6 +19,7 @@ from trino.exceptions import TrinoUserError
 from trino_test_server import needs_trino, query_result, query_rows, server_client
 
 import convert_power_query_to_trino as converter
+from tools.power_query_parts import data_mashup_item
 
 D = dt.date
 
@@ -720,17 +719,10 @@ def test_queries_reading_two_different_connections_are_left() -> None:
 
 def data_mashup_workbook(section: str) -> bytes:
     """A workbook holding a Data Mashup as Excel writes one ([MS-QDEFF]): base64 in customXml, UTF-16."""
-    package = io.BytesIO()
-    with zipfile.ZipFile(package, "w") as inner:
-        inner.writestr("[Content_Types].xml", "<Types/>")
-        inner.writestr("Formulas/Section1.m", "\ufeff" + section)
-    fields = (package.getvalue(), b"<Permissions/>", b"<Metadata/>", b"")
-    stream = struct.pack("<I", 0) + b"".join(struct.pack("<I", len(f)) + f for f in fields)
-    item = f'<?xml version="1.0" encoding="utf-16"?><DataMashup xmlns="http://schemas.microsoft.com/DataMashup">{base64.b64encode(stream).decode()}</DataMashup>'
     workbook = io.BytesIO()
     with zipfile.ZipFile(workbook, "w") as outer:
         outer.writestr("xl/workbook.xml", "<workbook/>")
-        outer.writestr("customXml/item1.xml", b"\xff\xfe" + item.encode("utf-16-le"))
+        outer.writestr("customXml/item1.xml", data_mashup_item(section))
     return workbook.getvalue()
 
 

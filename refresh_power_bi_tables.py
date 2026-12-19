@@ -64,6 +64,7 @@ CellValue = str | int | float | bool | None
 POWER_BI_RESOURCE_SCOPE = "https://analysis.windows.net/powerbi/api/.default"
 TOKEN_EXCHANGE_SCOPE = "api://AzureADTokenExchange/.default"
 EXECUTE_QUERIES_ADDRESS = "https://api.powerbi.com/v1.0/myorg/datasets/{model_id}/executeQueries"
+EXCEL_ROW_LIMIT = 1_048_576  # Microsoft: "Excel specifications and limits", rows on a worksheet
 EXCEL_CELL_TEXT_LIMIT = 32_767  # Microsoft: "Excel specifications and limits", characters in a cell
 CUBE_FUNCTIONS = ("CUBEVALUE", "CUBEMEMBER", "CUBESET", "CUBESETCOUNT", "CUBERANKEDMEMBER", "CUBEMEMBERPROPERTY", "CUBEKPIMEMBER")
 
@@ -109,11 +110,16 @@ class RefreshOutcome:
     workbook: bytes
     tables: tuple[TableRefresh, ...]
     left_for_excel: tuple[str, ...]
+    source_name: str = "Power BI"  # what the tables were refreshed from, as the report names it
+
+
+class WorkbookRefresher(Protocol):
+    def refresh(self, workbook: bytes) -> RefreshOutcome: ...
 
 
 @dataclass(frozen=True)
-class ConnectedTable:
-    """A query table bound to a Power BI connection, as found in the workbook's parts."""
+class QueryTablePlace:
+    """Where a query table sits in the workbook's parts: what any refresh needs to write its rows."""
 
     sheet_name: str
     sheet_index: int
@@ -123,8 +129,6 @@ class ConnectedTable:
     reference: str
     column_names: tuple[str, ...]
     query_table_name: str
-    model_id: str
-    query: str
     unsupported_layout: str | None  # why the table cannot be refreshed here, when it cannot
 
     @property
@@ -142,6 +146,22 @@ class ConnectedTable:
     @property
     def last_row(self) -> int:
         return bounds_of(self.reference)[3]
+
+
+@dataclass(frozen=True)
+class ConnectedTable(QueryTablePlace):
+    """A query table bound to a Power BI connection, as found in the workbook's parts."""
+
+    model_id: str
+    query: str
+
+
+@dataclass(frozen=True)
+class WorkbookConnection:
+    """One connection of the workbook's connections part: its connection string and command, as Excel wrote them."""
+
+    connection_text: str
+    command: str
 
 
 def bounds_of(reference: str) -> tuple[int, int, int, int]:
@@ -251,10 +271,14 @@ class PowerBIExecuteQueries:
         return urllib.request.Request(EXECUTE_QUERIES_ADDRESS.format(model_id=model_id), data=body, headers=headers, method="POST")
 
     def _token(self) -> str:
-        try:
-            return self._token_source()
-        except Exception as error:  # noqa: BLE001 (the identity library raises several kinds; each table reports it)
-            raise QueryFailed(f"could not sign in to Power BI: {error}") from None
+        return signed_in_token(self._token_source)
+
+
+def signed_in_token(token_source: Callable[[], str]) -> str:
+    try:
+        return token_source()
+    except Exception as error:  # noqa: BLE001 (the identity library raises several kinds; each table reports it)
+        raise QueryFailed(f"could not sign in to Power BI: {error}") from None
 
 
 def _http_error_message(error: urllib.error.HTTPError) -> str:
@@ -309,18 +333,26 @@ def decode_excel_text(text: str) -> str:
     return EXCEL_CHARACTER_ESCAPE.sub(lambda match: chr(int(match.group(1), 16)), text)
 
 
-def power_bi_connections(archive: zipfile.ZipFile, workbook_part: str) -> dict[str, PowerBIConnection]:
-    """Connections that point at a Power BI semantic model, by connection id."""
+def workbook_connections(archive: zipfile.ZipFile, workbook_part: str) -> dict[str, WorkbookConnection]:
+    """Every database connection of the workbook (those with a dbPr), by connection id."""
     part = _related_part(archive, workbook_part, "/connections")
     if part is None:
         return {}
-    found: dict[str, PowerBIConnection] = {}
+    found: dict[str, WorkbookConnection] = {}
     for connection in calculator.descendants_named(ElementTree.fromstring(archive.read(part)), "connection"):
         properties = next(calculator.descendants_named(connection, "dbPr"), None)
-        connection_text = properties.get("connection", "") if properties is not None else ""
-        model = POWER_BI_MODEL.search(connection_text)
-        if properties is not None and model and POWER_BI_SOURCE.search(connection_text):
-            found[connection.get("id", "")] = PowerBIConnection(model.group(1), decode_excel_text(properties.get("command", "")))
+        if properties is not None:
+            found[connection.get("id", "")] = WorkbookConnection(properties.get("connection", ""), decode_excel_text(properties.get("command", "")))
+    return found
+
+
+def power_bi_connections(archive: zipfile.ZipFile, workbook_part: str) -> dict[str, PowerBIConnection]:
+    """Connections that point at a Power BI semantic model, by connection id."""
+    found: dict[str, PowerBIConnection] = {}
+    for identifier, connection in workbook_connections(archive, workbook_part).items():
+        model = POWER_BI_MODEL.search(connection.connection_text)
+        if model and POWER_BI_SOURCE.search(connection.connection_text):
+            found[identifier] = PowerBIConnection(model.group(1), connection.command)
     return found
 
 
@@ -333,15 +365,47 @@ def _related_parts(archive: zipfile.ZipFile, source_part: str, type_suffix: str)
 
 
 def find_connected_tables(workbook: bytes) -> tuple[ConnectedTable, ...]:
+    return tuple(
+        _connected_table(place, connection)
+        for place, connection in _query_tables_with_power_bi(workbook)
+        if QUERY_START.match(connection.command)
+    )
+
+
+def _query_tables_with_power_bi(workbook: bytes) -> Iterator[tuple[QueryTablePlace, PowerBIConnection]]:
+    with zipfile.ZipFile(BytesIO(workbook)) as archive:
+        connections = power_bi_connections(archive, calculator.WorkbookPackage.from_archive(archive).workbook_part_path)
+    for place, connection_id in find_query_tables(workbook):
+        if connection_id in connections:
+            yield place, connections[connection_id]
+
+
+def _connected_table(place: QueryTablePlace, connection: PowerBIConnection) -> ConnectedTable:
+    return ConnectedTable(
+        sheet_name=place.sheet_name,
+        sheet_index=place.sheet_index,
+        sheet_part=place.sheet_part,
+        table_part=place.table_part,
+        table_name=place.table_name,
+        reference=place.reference,
+        column_names=place.column_names,
+        query_table_name=place.query_table_name,
+        unsupported_layout=place.unsupported_layout,
+        model_id=connection.model_id,
+        query=connection.command,
+    )
+
+
+def find_query_tables(workbook: bytes) -> tuple[tuple[QueryTablePlace, str], ...]:
+    """Every query table of the workbook (a table of type queryTable), with the id of the connection it is bound to."""
     with zipfile.ZipFile(BytesIO(workbook)) as archive:
         package = calculator.WorkbookPackage.from_archive(archive)
-        connections = power_bi_connections(archive, package.workbook_part_path)
         sheet_indexes = _sheet_indexes(archive, package.workbook_part_path)
         return tuple(
-            table
+            found
             for sheet_name, sheet_part in package.sheet_part_paths.items()
             for table_part in _related_parts(archive, sheet_part, "/table")
-            if (table := _connected_table(archive, connections, sheet_name, sheet_indexes[sheet_name], sheet_part, table_part)) is not None
+            if (found := _query_table(archive, sheet_name, sheet_indexes[sheet_name], sheet_part, table_part)) is not None
         )
 
 
@@ -351,19 +415,14 @@ def _sheet_indexes(archive: zipfile.ZipFile, workbook_part: str) -> dict[str, in
     return {sheet.get("name", ""): index for index, sheet in enumerate(sheets)}
 
 
-def _connected_table(
-    archive: zipfile.ZipFile, connections: Mapping[str, PowerBIConnection], sheet_name: str, sheet_index: int, sheet_part: str, table_part: str
-) -> ConnectedTable | None:
+def _query_table(archive: zipfile.ZipFile, sheet_name: str, sheet_index: int, sheet_part: str, table_part: str) -> tuple[QueryTablePlace, str] | None:
     table = ElementTree.fromstring(archive.read(table_part))
     query_table_part = _related_part(archive, table_part, "/queryTable")
     if table.get("tableType") != "queryTable" or query_table_part is None:
         return None
     query_table = ElementTree.fromstring(archive.read(query_table_part))
-    connection = connections.get(query_table.get("connectionId", ""))
-    if connection is None or not QUERY_START.match(connection.command):
-        return None
     columns = list(calculator.descendants_named(table, "tableColumn"))
-    return ConnectedTable(
+    place = QueryTablePlace(
         sheet_name=sheet_name,
         sheet_index=sheet_index,
         sheet_part=sheet_part,
@@ -372,10 +431,9 @@ def _connected_table(
         reference=table.get("ref", ""),
         column_names=tuple(column.get("name", "") for column in columns),
         query_table_name=query_table.get("name", ""),
-        model_id=connection.model_id,
-        query=connection.command,
         unsupported_layout=_unsupported_layout(table, columns, query_table),
     )
+    return place, query_table.get("connectionId", "")
 
 
 def _unsupported_layout(table: ElementTree.Element, columns: Sequence[ElementTree.Element], query_table: ElementTree.Element) -> str | None:
@@ -593,16 +651,20 @@ class TableRefresher:
     def _refresh_table(self, workbook: bytes, table: ConnectedTable) -> tuple[bytes, int]:
         if table.unsupported_layout is not None:
             raise TableNotRefreshable(table.unsupported_layout)
-        result = self._queries.run(table.model_id, table.query)
-        order = column_order(table.column_names, result)
-        with zipfile.ZipFile(BytesIO(workbook)) as archive:
-            change = TableWriter(archive, table).write(result, order)
-            replacements = {
-                change.sheet_part: change.sheet_text.encode("utf-8"),
-                table.table_part: change.table_text.encode("utf-8"),
-                calculator.WorkbookPackage.from_archive(archive).workbook_part_path: change.workbook_text.encode("utf-8"),
-            }
-            return calculator.copy_archive(archive, replacements), change.row_count
+        return write_query_result(workbook, table, self._queries.run(table.model_id, table.query))
+
+
+def write_query_result(workbook: bytes, table: QueryTablePlace, result: QueryResult) -> tuple[bytes, int]:
+    """The workbook with the result in the table's rows (the table, its filter and its hidden name resized), and the row count."""
+    order = column_order(table.column_names, result)
+    with zipfile.ZipFile(BytesIO(workbook)) as archive:
+        change = TableWriter(archive, table).write(result, order)
+        replacements = {
+            change.sheet_part: change.sheet_text.encode("utf-8"),
+            table.table_part: change.table_text.encode("utf-8"),
+            calculator.WorkbookPackage.from_archive(archive).workbook_part_path: change.workbook_text.encode("utf-8"),
+        }
+        return calculator.copy_archive(archive, replacements), change.row_count
 
 
 def column_order(table_columns: Sequence[str], result: QueryResult) -> tuple[int, ...]:
@@ -617,7 +679,7 @@ def column_order(table_columns: Sequence[str], result: QueryResult) -> tuple[int
 class TableWriter:
     """Puts a result into one table's rows and resizes the table, its filter and its hidden name."""
 
-    def __init__(self, archive: zipfile.ZipFile, table: ConnectedTable) -> None:
+    def __init__(self, archive: zipfile.ZipFile, table: QueryTablePlace) -> None:
         self._archive = archive
         self._table = table
         self._package = calculator.WorkbookPackage.from_archive(archive)
@@ -641,6 +703,8 @@ class TableWriter:
 
     def _check_room(self, rows: SheetRows, new_last_row: int) -> None:
         table = self._table
+        if new_last_row > EXCEL_ROW_LIMIT:
+            raise TableNotRefreshable(f"the result needs rows down to {new_last_row:,}, past the {EXCEL_ROW_LIMIT:,} rows a sheet has")
         if new_last_row <= table.last_row:
             return
         used = rows.used_cell_in(table.last_row + 1, new_last_row, table.first_column, table.last_column)
@@ -754,18 +818,19 @@ class WorkbookRunReport:
     tables: tuple[TableRefresh, ...]
     left_for_excel: tuple[str, ...]
     calculation: calculator.RecalculationReport
+    source_name: str = "Power BI"
 
     def to_json(self) -> dict[str, object]:
         return {
             "workbook": str(self.path),
-            "power_bi_tables": [table.to_json() for table in self.tables],
+            f"{self.source_name.lower().replace(' ', '_')}_tables": [table.to_json() for table in self.tables],
             "left_for_excel": list(self.left_for_excel),
             "calculation": self.calculation.to_json(),
         }
 
 
 class RefreshAndCalculateRun:
-    def __init__(self, refresher: TableRefresher, recalculator: calculator.WorkbookRecalculator) -> None:
+    def __init__(self, refresher: WorkbookRefresher, recalculator: calculator.WorkbookRecalculator) -> None:
         self._refresher = refresher
         self._recalculator = recalculator
 
@@ -780,18 +845,18 @@ class RefreshAndCalculateRun:
         outcome = self._refresher.refresh(path.read_bytes())
         if outcome.workbook != path.read_bytes():
             replace_file(path, outcome.workbook)
-        return WorkbookRunReport(path, outcome.tables, outcome.left_for_excel, self._recalculator.recalculate(path, path))
+        return WorkbookRunReport(path, outcome.tables, outcome.left_for_excel, self._recalculator.recalculate(path, path), outcome.source_name)
 
     def _refresh_root(self, input_path: Path, output_path: Path) -> WorkbookRunReport:
         outcome = self._refresher.refresh(input_path.read_bytes())
         if outcome.workbook == input_path.read_bytes():
-            return WorkbookRunReport(input_path, outcome.tables, outcome.left_for_excel, self._recalculator.recalculate(input_path, output_path))
+            return WorkbookRunReport(input_path, outcome.tables, outcome.left_for_excel, self._recalculator.recalculate(input_path, output_path), outcome.source_name)
         refreshed = sibling_working_copy(input_path, outcome.workbook)  # beside the input, so its links resolve as they did
         try:
             calculation = self._recalculator.recalculate(refreshed, output_path)
         finally:
             refreshed.unlink(missing_ok=True)
-        return WorkbookRunReport(input_path, outcome.tables, outcome.left_for_excel, replace(calculation, input_path=str(input_path)))
+        return WorkbookRunReport(input_path, outcome.tables, outcome.left_for_excel, replace(calculation, input_path=str(input_path)), outcome.source_name)
 
 
 def replace_file(path: Path, content: bytes) -> None:
@@ -842,7 +907,7 @@ def print_run_summary(report: WorkbookRunReport) -> None:
     print(f"{report.path.name}:")
     for table in report.tables:
         detail = f"{table.row_count} rows" if table.status is RefreshStatus.REFRESHED else table.reason
-        print(f"  Power BI table {table.sheet_name}!{table.table_name}: {table.status.value} ({detail})")
+        print(f"  {report.source_name} table {table.sheet_name}!{table.table_name}: {table.status.value} ({detail})")
     for item in report.left_for_excel:
         print(f"  left for Excel to refresh on open: {item}")
     calculator.print_summary(report.calculation)
