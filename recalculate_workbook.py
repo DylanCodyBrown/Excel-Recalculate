@@ -342,7 +342,11 @@ VERIFIED_FUNCTIONS: frozenset[str] = frozenset({
 # the engine computes them in 64-bit integers, which wrap around silently
 # (FACTDOUBLE(40) gives 8.6E+18 instead of 2.6E+24).
 FUNCTIONS_FAILING_STRESS_TESTS = frozenset({"FACTDOUBLE", "LCM"})
-TRUSTED_FUNCTIONS = VERIFIED_FUNCTIONS - FUNCTIONS_FAILING_STRESS_TESTS
+
+# Verified with numpy 1.26, then wrong with numpy 2 (the version Python 3.13 needs) when
+# tools/regression/compare_with_excel.py was run again: 766 cells of one sample workbook.
+FUNCTIONS_FAILING_WITH_NUMPY_2 = frozenset({"BIN2HEX", "BIN2OCT", "HEX2BIN", "HEX2OCT", "OCT2BIN", "OCT2HEX"})
+TRUSTED_FUNCTIONS = VERIFIED_FUNCTIONS - FUNCTIONS_FAILING_STRESS_TESTS - FUNCTIONS_FAILING_WITH_NUMPY_2
 
 # Functions that count characters: Excel counts a character outside the Basic Multilingual
 # Plane (most emoji) as two, the engine counts it as one.

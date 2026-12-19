@@ -1028,3 +1028,10 @@ def test_formulas_with_table_references_are_calculated_and_kept(tmp_path: Path) 
     assert "B6" not in front
     workbook_formulas = {key: value for key, value in formulas_of(output).items() if not key.startswith("_CalculationLog!")}
     assert workbook_formulas == formulas_of(input_path)
+
+
+def test_base_conversions_that_numpy_2_gets_wrong_are_not_trusted() -> None:
+    wrong_with_numpy_2 = {"BIN2HEX", "BIN2OCT", "HEX2BIN", "HEX2OCT", "OCT2BIN", "OCT2HEX"}
+
+    assert not wrong_with_numpy_2 & subject.TRUSTED_FUNCTIONS
+    assert {"BIN2DEC", "OCT2DEC"} <= subject.TRUSTED_FUNCTIONS
