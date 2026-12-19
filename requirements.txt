@@ -6,3 +6,5 @@ azure-identity==1.27.1  # only for refresh_power_bi_tables.py
 duckdb==2.0.1  # only for refresh_trino_power_query.py (combining queries that read more than Trino)
 trino==0.341.0  # only for the command lines of the Trino scripts; a function app passes its own client
 pbixray==0.15.5  # only for extract_power_query.py on newer Power BI files (.pbix)
+azure-functions==2.4.0  # only for function_app.py (Python 3.13 and later)
+azure-storage-blob==12.31.1  # only for function_app.py jobs (tool_channels.py)

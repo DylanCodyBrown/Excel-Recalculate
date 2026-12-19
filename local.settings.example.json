@@ -1,0 +1,18 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "FUNCTIONS_WORKER_RUNTIME": "python",
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "JobStorage": "UseDevelopmentStorage=true",
+    "TRINO_HOST": "",
+    "TRINO_PORT": "443",
+    "TRINO_USER": "",
+    "TRINO_HTTP_SCHEME": "https",
+    "POWER_BI_TENANT_ID": "",
+    "POWER_BI_CLIENT_ID": "",
+    "MANAGED_IDENTITY_CLIENT_ID": "",
+    "DUCKDB_MEMORY_LIMIT": "1GB",
+    "MAXIMUM_UNPACKED_MEGABYTES": "200",
+    "MAXIMUM_LINKED_WORKBOOKS": "50"
+  }
+}

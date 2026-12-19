@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .mypy_cache/
 .pytest_cache/
+local.settings.json
+.venv/
+.python_packages/

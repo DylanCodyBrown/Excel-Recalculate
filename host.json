@@ -1,0 +1,25 @@
+{
+  "version": "2.0",
+  "functionTimeout": "01:00:00",
+  "logging": {
+    "logLevel": {
+      "default": "Information"
+    }
+  },
+  "extensionBundle": {
+    "id": "Microsoft.Azure.Functions.ExtensionBundle",
+    "version": "[4.0.0, 5.0.0)"
+  },
+  "extensions": {
+    "mcp": {
+      "serverName": "Workbook tools",
+      "serverVersion": "1.0.0",
+      "instructions": "Tools for Excel workbooks and Power Query, without Excel. Send files as base64 (workbook_base64 or file_base64) with their file_name. Workbook tools return workbook_base64 with every formula kept and its value cached, plus a report of what was calculated, refreshed or left as it was and why. Call check_workbook_compatibility first when unsure whether a workbook can be refreshed and calculated here."
+    },
+    "queues": {
+      "batchSize": 1,
+      "newBatchThreshold": 0,
+      "maxDequeueCount": 2
+    }
+  }
+}
