@@ -308,11 +308,11 @@ class SourceRows:
         return duckpq.Resolved(list(result.column_names))
 
     def _rows_of(self, source: duckpq.Source) -> TabularResult:
-        if source.function in (ODBC_DATA_SOURCE, ODBC_QUERY):
+        if is_trino_source(source):
             return self._trino_rows(source)
-        if source.function == ANALYSIS_SERVICES_DATABASE:
+        if is_power_bi_source(source):
             return self._power_bi_rows(source)
-        raise QueryNotRun(f"{source.words()} is not read here: only ODBC (read through Trino) and Power BI semantic models are")
+        raise QueryNotRun(not_read_here(source))
 
     def _trino_rows(self, source: duckpq.Source) -> TabularResult:
         connection = odbc_connection_text(source.arguments[0] if source.arguments else "")
@@ -327,13 +327,31 @@ class SourceRows:
             raise QueryNotRun(f"Trino could not read {source.words()}: {error}") from None
 
     def _power_bi_rows(self, source: duckpq.Source) -> TabularResult:
-        server, model, options = (list(source.arguments) + [None, None, None])[:3]
-        query = options.get("Query") if isinstance(options, dict) else None
-        if not isinstance(query, str) or not isinstance(model, str):
-            raise QueryNotRun(
-                f"{source.words()} is read only through a Data Analysis Expressions query in its Query option: navigating the model's cubes is not converted"
-            )
-        return self._power_bi.run(workspace_of(str(server)), model, query)
+        return self._power_bi.run(*power_bi_query_of(source))
+
+
+def is_trino_source(source: duckpq.Source) -> bool:
+    return source.function in (ODBC_DATA_SOURCE, ODBC_QUERY)
+
+
+def is_power_bi_source(source: duckpq.Source) -> bool:
+    return source.function == ANALYSIS_SERVICES_DATABASE
+
+
+def not_read_here(source: duckpq.Source) -> str:
+    return f"{source.words()} is not read here: only ODBC (read through Trino) and Power BI semantic models are"
+
+
+def power_bi_query_of(source: duckpq.Source) -> tuple[str, str, str]:
+    """The workspace, model and Data Analysis Expressions query of an AnalysisServices.Database source;
+    QueryNotRun when it has no Query option, NotPowerBI when its server is not a Power BI workspace."""
+    server, model, options = (list(source.arguments) + [None, None, None])[:3]
+    query = options.get("Query") if isinstance(options, dict) else None
+    if not isinstance(query, str) or not isinstance(model, str):
+        raise QueryNotRun(
+            f"{source.words()} is read only through a Data Analysis Expressions query in its Query option: navigating the model's cubes is not converted"
+        )
+    return workspace_of(str(server)), model, query
 
 
 def odbc_connection_text(argument: object) -> str:
