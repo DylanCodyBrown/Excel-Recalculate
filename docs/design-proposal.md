@@ -154,13 +154,10 @@ class SupportedFunctionCatalog(Protocol):
   stay byte-identical.
 - **Idempotent:** writing the same results twice gives identical bytes.
 
-## Policy for unsupported formulas (needs your decision)
+## Policy for unsupported formulas (decided)
 
-Proposed default: **write what can be verified, leave the rest untouched, log
+Decision: **write what can be verified, leave the rest untouched, log
 the report, and mark the run "partial"** so it can be found and alerted on.
-An option `fail_on_unsupported` per folder or per file pattern would make a
-partial result fail the whole file instead. This is a configuration value, not
-a flag argument on a function.
 
 ## Large workbooks
 
@@ -282,21 +279,27 @@ NOW, TODAY, RAND) are excluded from the comparison and listed separately.
 
 ---
 
-## Open questions for you
+## Decisions (2026-12-19)
 
-1. **Real workbooks.** Can you share 3 to 5 of your real source workbooks (any
-   sensitive data replaced)? Better still: open one in desktop Excel, let it
-   calculate, save it, and share that copy. Its cached values become exact
-   ground truth for your formulas.
-2. **Sizes.** Largest file size and formula count you expect? How many rows in
-   the back-sheet data tables?
-3. **Unsupported policy.** Is the default above (write what is verified, log the
-   rest, mark the run "partial") right, or should any unsupported formula fail the file?
-4. **Excel tables.** Do your automations create Excel tables (openpyxl `Table`),
-   and do formulas use `Table[Column]` references? The engine cannot parse these
-   today, so this decides how much work goes into translating them.
-5. **Linked workbooks.** Do your linked workbooks use SUMIFS / COUNTIFS / OFFSET /
-   INDIRECT pointing *into* the source file? Those return `#VALUE!` when the
-   source is closed, whatever we write. Excel itself behaves this way.
-6. **Hosting plan.** Flex Consumption (cheaper, 4 GB maximum per instance) or
-   Premium (up to 14 GB)? The answer depends on question 2.
+1. **Test workbooks:** build a look-alike generator. It writes, with openpyxl,
+   a workbook shaped like the real automations: back sheets of plain data
+   (a header row plus data rows, **not** named Excel tables) feeding front-sheet
+   INDEX/MATCH, SUMIFS, COUNTIFS and lookups. You open it once in desktop
+   Excel and save it, so Excel supplies the expected answers. The generator takes
+   a size setting so the same shape can be produced at 5, 15 and 25 megabytes.
+2. **Size:** medium, 5 to 25 megabytes per workbook.
+3. **Unsupported formulas:** write what is verified, leave the rest untouched,
+   log the list, and mark the run "partial". No per-folder override for now.
+4. **Named Excel tables:** not used by the current automations, but this is a
+   general-purpose tool. Detect every form of table reference (`Table1[Col]`,
+   `Table1[[#This Row],[Col]]`, `Table1[#All]`, `[@Col]`...) and translate it to
+   an ordinary range for calculation only. The formula in the file is never
+   changed. Any form we cannot translate is reported as unsupported.
+5. **Linked (downstream) workbooks:** out of scope. The README documents
+   Excel's closed-source `#VALUE!` behavior for SUMIFS, COUNTIFS, OFFSET,
+   INDIRECT and the D-functions. No warnings and no link refreshing.
+6. **Hosting:** Azure Functions **Flex Consumption** plan. Its largest instance
+   has 4 gigabytes of memory, so the first measurement task is whether a
+   25-megabyte workbook fits. The configured size and formula limits come from
+   that measurement. If 25 megabytes does not fit, I'll report the numbers
+   before changing anything.
